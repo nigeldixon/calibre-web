@@ -767,6 +767,8 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
     assert "adobe_location, IsEncrypted" in sql
     assert "NULL, 'false', 'true'" in sql
     assert "NumShortcovers = COALESCE(NumShortcovers, 0) + 1" in sql
+    assert "ChapterIDBookmarked = '" + DEFAULT_UUID + \
+        "!OEBPS!chapter1.xhtml#kobo.1.1'" in sql
 
     with sqlite3.connect(device.db) as connection:
         connection.executescript(sql)
@@ -775,15 +777,17 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
             "ChapterIDBookmarked FROM content WHERE ContentID = ?",
             (f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml-1",),
         ).fetchone()
-        shortcovers = connection.execute(
-            "SELECT NumShortcovers FROM content WHERE ContentID = ?",
-            (DEFAULT_UUID,),
-        ).fetchone()[0]
+        book_row = connection.execute(
+            "SELECT NumShortcovers, ChapterIDBookmarked FROM content "
+            "WHERE ContentID = ?", (DEFAULT_UUID,),
+        ).fetchone()
     assert row == (
         "899", "application/x-kobo-epub+zip", DEFAULT_UUID, "Page 12", None,
         f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml",
     )
-    assert shortcovers == 3
+    assert book_row == (
+        3, f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml#kobo.1.1",
+    )
 
 
 def test_launcher_does_not_write_database_when_save_incomplete(device):

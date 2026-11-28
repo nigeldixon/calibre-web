@@ -14,8 +14,9 @@ The launcher does **not** call any hypothesis-specific server code. It only:
    /kobo/<token>/chapters/<uuid>?name=<title>&location=<current chapter>&client=<session>
    ```
 6. Waits for the form to report a successful save, then adds an additive
-   `ContentType=899` TOC row to `KoboReader.sqlite` so the new chapter is
-   visible in Nickel immediately. The downloaded book file is not changed.
+   `ContentType=899` TOC row to `KoboReader.sqlite` and points the book's
+   `ChapterIDBookmarked` at it, so both the TOC and the reader header show the
+   new chapter immediately. The downloaded book file is not changed.
 
 The form is prefilled, so you normally just type the chapter name (e.g. `Page 12`) and press **Save chapter**.
 
@@ -104,7 +105,7 @@ Then safely eject and reboot so NickelMenu and the init script pick up any confi
 3. Tap the reader menu → **Add chapter mark**.
 4. The modal browser opens with the chapter list and a free-text location prefilled from the tracker (or from Kobo's bookmark when no tracker state is available).
 5. Enter the chapter name and, if the listed page is not right, adjust the free-text location.
-6. Press **Save chapter**. The launcher detects the save and adds the chapter to the reader's table of contents immediately; close the modal with **Quit** when finished.
+6. Press **Save chapter**. The launcher detects the save and adds the chapter to the reader's table of contents and header immediately; close the modal with **Quit** when finished.
 7. Run **Sync** on the device. Nickel uses a two-step entitlement exchange for rewritten books: the book may briefly disappear on the first pass, then it is fetched again on the immediately following sync pass and becomes the durable copy of the same chapter mark.
 
 ## Verify device-side detection

@@ -445,6 +445,8 @@ END {
     new_id_sql=$(sql_quote "$new_id")
     mime_sql=$(sql_quote "$mime")
     bookmark_sql=$(sql_quote "$bookmark")
+    header_target=${bookmark%%#*}
+    header_sql=$(sql_quote "${header_target}#kobo.1.1")
     if [ "$kepub" = "1" ]; then
         adobe_sql=NULL
     else
@@ -455,6 +457,7 @@ END {
 INSERT INTO content (ContentID, ContentType, MimeType, BookID, BookTitle, Title, Attribution, adobe_location, IsEncrypted, FirstTimeReading, ParagraphBookmarked, BookmarkWordOffset, VolumeIndex, ___NumPages, ReadStatus, ___UserID, ___FileOffset, ___FileSize, ___PercentRead, Depth, ChapterIDBookmarked)
 VALUES ('$new_id_sql', 899, '$mime_sql', '$uuid_sql', '$title_sql', '$name_sql', NULL, $adobe_sql, 'false', 'true', 0, 0, $index_value, -1, 0, '', 0, 0, 0, $depth, NULLIF('$bookmark_sql',''));
 UPDATE content SET NumShortcovers = COALESCE(NumShortcovers, 0) + 1 WHERE ContentID = '$uuid_sql' AND ContentType = 6;
+UPDATE content SET ChapterIDBookmarked = '$header_sql' WHERE ContentID = '$uuid_sql' AND ContentType = 6;
 COMMIT;"
     execute_sql_write "$insert_sql" 2>>"$LOG"
 }
