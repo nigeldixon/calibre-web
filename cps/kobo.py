@@ -633,8 +633,8 @@ def _chapter_marker_path(client, book_uuid):
     return os.path.join(_chapter_marker_dir(), digest + '.json')
 
 
-def _record_chapter_save(client, book_uuid, name, location, downloads=()):
-    """Record a successful save so the device can update its local copy."""
+def _record_chapter_save(client, book_uuid, name, location):
+    """Record a successful save so the device can add a local TOC row."""
     if not _valid_chapter_client(client):
         return
     # The launcher parses line-oriented output; keep values on one line.
@@ -650,13 +650,6 @@ def _record_chapter_save(client, book_uuid, name, location, downloads=()):
                 'saved': True,
                 'name': one_line(name),
                 'location': one_line(location),
-                'downloads': [
-                    {
-                        'format': one_line(item.get('format', '')),
-                        'url': one_line(item.get('url', '')),
-                    }
-                    for item in downloads if isinstance(item, dict)
-                ],
                 'saved_at': datetime.now(timezone.utc).isoformat(),
             }, marker)
         os.replace(temporary, _chapter_marker_path(client, book_uuid))
@@ -687,11 +680,6 @@ def _chapter_device_result_response(data):
     if data.get('saved'):
         lines.append('name=' + str(data.get('name', '')))
         lines.append('location=' + str(data.get('location', '')))
-        for item in data.get('downloads', ()):
-            if not isinstance(item, dict):
-                continue
-            lines.append('download={}|{}'.format(
-                item.get('format', ''), item.get('url', '')))
     response = make_response('\n'.join(lines) + '\n')
     response.headers['Content-Type'] = 'text/plain; charset=utf-8'
     return response
@@ -910,23 +898,8 @@ def HandleChapterForm(book_uuid):
     location = epub_chapters.target_to_string(target)
     log.info(
         "Kobo chapter %r added to book %s at %s", name, book_uuid, location)
-    downloads = []
-    for item in rewritten:
-        book_format = item.get('format')
-        if not book_format:
-            continue
-        try:
-            downloads.append({
-                'format': book_format,
-                'url': get_download_url_for_book(
-                    book.id, book_format, book.last_modified),
-            })
-        except Exception as exc:
-            log.warning(
-                "Could not build device download URL for %s: %s",
-                book_format, exc)
     try:
-        _record_chapter_save(client, book_uuid, name, location, downloads)
+        _record_chapter_save(client, book_uuid, name, location)
     except Exception as exc:
         # The server rewrite is durable; device-side feedback is best-effort.
         log.warning("Could not record chapter save for device: %s", exc)

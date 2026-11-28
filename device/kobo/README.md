@@ -14,11 +14,12 @@ The launcher does **not** call any hypothesis-specific server code. It only:
    /kobo/<token>/chapters/<uuid>?name=<title>&location=<current chapter>&client=<session>
    ```
 6. Waits for the form to report a successful save, then adds an additive
-   `ContentType=899` TOC row to `KoboReader.sqlite`, points the book's
-   `ChapterIDBookmarked` at it, downloads the server-rewritten copy of the
-   book, and replaces the cached file in `.kobo/kepub`. A full Nickel rescan
-   reimports the new TOC, so the header shows the new chapter when the book is
-   reopened. The Calibre library file is never changed by the launcher.
+   `ContentType=899` TOC row to `KoboReader.sqlite` and points the book's
+   `ChapterIDBookmarked` at it. The new row is cloned from an existing chapter
+   row so Nickel gets the same native fields it would have imported from the
+   book. The downloaded book file is not changed. Nickel does not reload its
+   cached chapter labels while the book is open, so the reader list updates
+   straight away and the header catches up on reopen/sync.
 
 The form is prefilled, so you normally just type the chapter name (e.g. `Page 12`) and press **Save chapter**.
 
@@ -31,7 +32,7 @@ The form is prefilled, so you normally just type the chapter name (e.g. `Page 12
 | Bundled `sqlite3-armv7` | Statically linked SQLite CLI used to read the current book. Stock Kobo firmware has no `sqlite3` command; no extra install is needed. |
 | calibre-web Kobo sync | The `api_endpoint=` line must already point at calibre-web. Generate it from **Profile → Kobo Sync Token → Create/View**. |
 | Book must be synced from calibre-web | Synced books have `ContentID` equal to the Calibre UUID. USB-sideloaded books have a path there and cannot be used with this endpoint. |
-| `wget` | Used for the server-side allow-list check, polling the save result, and downloading the rewritten book. If unavailable, the launcher opens the form directly, but the local TOC and file update cannot be applied until the next sync. |
+| `wget` | Used for the server-side allow-list check and for polling the save result. If unavailable, the launcher opens the form directly, but the local TOC row cannot be added until the next sync. |
 
 ## Install the complete package
 
@@ -107,8 +108,8 @@ Then safely eject and reboot so NickelMenu and the init script pick up any confi
 3. Tap the reader menu → **Add chapter mark**.
 4. The modal browser opens with the chapter list and a free-text location prefilled from the tracker (or from Kobo's bookmark when no tracker state is available).
 5. Enter the chapter name and, if the listed page is not right, adjust the free-text location.
-6. Press **Save chapter**. The launcher detects the save, adds the TOC row, replaces the downloaded book with the rewritten copy, and returns to the home screen. Reopen the book to see the new chapter in the header; close the modal with **Quit** when finished.
-7. The next **Sync** keeps the book downloaded and preserves the chapter mark. Nickel uses a two-step entitlement exchange for rewritten books: the book may briefly disappear on the first pass, then it is fetched again on the immediately following sync pass and becomes the durable copy of the same chapter mark.
+6. Press **Save chapter**. The launcher detects the save and adds the chapter to the reader's table of contents immediately; the header catches up when you reopen the book or sync. Close the modal with **Quit** when finished.
+7. Run **Sync** on the device. Nickel uses a two-step entitlement exchange for rewritten books: the book may briefly disappear on the first pass, then it is fetched again on the immediately following sync pass and becomes the durable copy of the same chapter mark.
 
 ## Verify device-side detection
 
@@ -153,7 +154,6 @@ The launcher and tracker logic can be exercised on a development machine with st
 | `KOBO_ADDON_DIR` | `/mnt/onboard/.adds/calibre-web-chapters` |
 | `KOBO_EREADER_CONF` | `/mnt/onboard/.kobo/Kobo/Kobo eReader.conf` |
 | `KOBO_READER_DB` | `/mnt/onboard/.kobo/KoboReader.sqlite` |
-| `KOBO_KEPUB_DIR` | `/mnt/onboard/.kobo/kepub` |
 | `KOBO_SQLITE` | bundled `sqlite3-armv7`, then any system `sqlite3` |
 | `KOBO_SQLITE_SYSTEM_PATHS` | `/usr/bin/sqlite3 /usr/local/bin/sqlite3` |
 | `KOBO_RESULT_ATTEMPTS` | `150` polls for a successful form save |
@@ -180,8 +180,8 @@ The script downloads the pinned SQLite amalgamation, patches out static-glibc `p
 - If no fresh tracker state exists, the launcher falls back to its old `ReadStatus`/`DateLastRead` query and to `ChapterIDBookmarked`, both of which may be stale.
 - The launcher's server check uses `GET /kobo/<token>/chapters/<uuid>?check=1`, which returns `{"served": true}` or `{"served": false}` without opening the form. If the check says the book is not served, sync that book from calibre-web first.
 - A successful form save writes a one-shot, session-scoped marker on the server. The launcher reads it from `GET /kobo/<token>/chapters/<uuid>/result?client=<session>` and then removes it, so a later launch cannot replay a stale mark.
-- The local TOC row is additive: it points at the existing chapter row via `ChapterIDBookmarked` and never modifies the Calibre library file. If the local insert fails, the server-side TOC rewrite still converges on the next sync.
-- After a successful save, the launcher downloads the rewritten EPUB/KEPUB from calibre-web and replaces the cached copy under `.kobo/kepub`, keeping the same UUID and downloaded state. If the download fails, the local TOC row still helps until the next sync.
+- The local TOC row is additive: it is cloned from an existing chapter row, points at the existing chapter via `ChapterIDBookmarked`, and never rewrites or replaces the downloaded EPUB/KEPUB. If the local insert fails, the server-side TOC rewrite still converges on the next sync.
+- Nickel caches chapter labels while a book is open, so changing `KoboReader.sqlite` updates the reader's chapter list but not the header text until the book is reopened or Nickel reimports the file. The launcher deliberately does not close the reader or force a rescan.
 - `ChapterIDBookmarked` is Kobo-generated and often looks like `OEBPS/Text/chapter1.xhtml#kobo.1.1`. TOC rows use the equivalent content ID `uuid!OEBPS!Text/chapter1.xhtml`; the launcher converts between the two when updating the reader header. The server strips `#kobo.*` / `#point(...)` fragments, so the chapter target is the clean path.
 - The title used as `name` prefill is the device's book title; it is only a starting value, not a TOC label.
 - The modal browser needs Wi-Fi. Opening a URL normally makes Nickel connect automatically.

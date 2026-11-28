@@ -829,36 +829,6 @@ def test_successful_post_records_consumable_device_marker(monkeypatch, tmp_path)
     assert again.get_data(as_text=True) == "saved=0\n"
 
 
-def test_successful_post_offers_rewritten_download_to_device(monkeypatch, tmp_path):
-    application, token, _, _, _ = _prepare(monkeypatch, tmp_path)
-    monkeypatch.setattr(
-        kobo,
-        "get_download_url_for_book",
-        lambda book_id, book_format, version=None: (
-            f"http://cw.test/kobo/{token}/download/{book_id}/"
-            f"{book_format.lower()}"),
-    )
-    client = application.test_client()
-
-    response = client.post(
-        f"/kobo/{token}/chapters/chapter-book-uuid",
-        data={
-            "name": "Page 12",
-            "location": "chapter1.xhtml",
-            "client": "device-downloads",
-        },
-    )
-    assert response.status_code == 200
-
-    result = client.get(
-        f"/kobo/{token}/chapters/chapter-book-uuid/result"
-        "?client=device-downloads")
-
-    assert result.get_data(as_text=True) == (
-        "saved=1\nname=Page 12\nlocation=chapter1.xhtml\n"
-        f"download=EPUB|http://cw.test/kobo/{token}/download/23/epub\n")
-
-
 def test_device_result_json_and_invalid_client(monkeypatch, tmp_path):
     application, token, _, _, _ = _prepare(monkeypatch, tmp_path)
     client = application.test_client()

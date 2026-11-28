@@ -114,20 +114,11 @@ def device(tmp_path):
         bin_dir / "wget",
         "\n".join(
             [
-                'dest=""',
-                'prev=""',
-                'for arg in "$@"; do',
-                '    if [ "$prev" = "-O" ]; then dest=$arg; fi',
-                '    prev=$arg',
-                'done',
                 'for last do :; done',
                 'printf "%s\\n" "$last" >> "$KOBO_WGET_LOG"',
                 'case "$last" in',
                 '    */result?*)',
                 '        if [ -n "${KOBO_RESULT_RESPONSE:-}" ]; then printf "%s\\n" "$KOBO_RESULT_RESPONSE"; else printf "saved=0\\n"; fi',
-                '        ;;',
-                '    */download/*)',
-                '        if [ -n "$dest" ]; then printf "%s" "${KOBO_DOWNLOAD_CONTENT:-PK}" > "$dest"; fi',
                 '        ;;',
                 '    *)',
                 '        if [ -n "${KOBO_WGET_RESPONSE:-}" ]; then printf "%s\\n" "$KOBO_WGET_RESPONSE"; else printf \'{"served":true}\\n\'; fi',
@@ -149,8 +140,6 @@ def device(tmp_path):
             "KOBO_QNDB_LOG": str(qndb_log),
             "KOBO_WGET_LOG": str(wget_log),
             "KOBO_WGET_RESPONSE": "",
-            "KOBO_DOWNLOAD_CONTENT": "PK-rewritten-book",
-            "KOBO_KEPUB_DIR": str(tmp_path / "kepub"),
             "KOBO_RESULT_RESPONSE": "",
             "WGET_EXIT_CODE": "0",
             "KOBO_RESULT_ATTEMPTS": "0",
@@ -741,14 +730,16 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
         )
         connection.execute(
             "INSERT INTO content (ContentID, ContentType, ___UserID, NumShortcovers) "
-            "VALUES (?, '6', '', 2)", (DEFAULT_UUID,))
+            "VALUES (?, '6', 'device-user', 2)", (DEFAULT_UUID,))
         connection.execute(
-            "INSERT INTO content (ContentID, ContentType, ___UserID, VolumeIndex) "
-            "VALUES (?, '899', '', 0)",
+            "INSERT INTO content (ContentID, ContentType, MimeType, ___UserID, "
+            "VolumeIndex) VALUES (?, '899', 'application/x-kobo-epub+zip', "
+            "'device-user', 0)",
             (f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml-0",))
         connection.execute(
-            "INSERT INTO content (ContentID, ContentType, ___UserID, VolumeIndex) "
-            "VALUES (?, '9', '', 0)",
+            "INSERT INTO content (ContentID, ContentType, MimeType, ___UserID, "
+            "VolumeIndex) VALUES (?, '9', 'application/xhtml+xml', "
+            "'device-user', 0)",
             (f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml",))
     device.env["KOBO_SQLITE_CHAPTER_ROWS"] = kepub_sqlite_rows()
     device.env["KOBO_RESULT_ATTEMPTS"] = "2"
@@ -775,16 +766,17 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
     assert "899" in sql
     assert "'Page 12'" in sql
     assert "NULLIF('" + DEFAULT_UUID + "!OEBPS!chapter1.xhtml','')" in sql
-    assert "adobe_location, IsEncrypted" in sql
-    assert "NULL, 'false', 'true'" in sql
-    assert "NumShortcovers = COALESCE(NumShortcovers, 0) + 1" in sql
+    assert ("CREATE TEMP TABLE cw_chapter_template AS SELECT * FROM content"
+            in sql)
+    assert "INSERT INTO content SELECT * FROM cw_chapter_template;" in sql
+    assert "NumShortcovers" not in sql
     assert "ChapterIDBookmarked = 'OEBPS/chapter1.xhtml#kobo.1.1'" in sql
 
     with sqlite3.connect(device.db) as connection:
         connection.executescript(sql)
         row = connection.execute(
             "SELECT ContentType, MimeType, BookID, Title, adobe_location, "
-            "ChapterIDBookmarked FROM content WHERE ContentID = ?",
+            "___UserID, ChapterIDBookmarked FROM content WHERE ContentID = ?",
             (f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml-1",),
         ).fetchone()
         book_row = connection.execute(
@@ -793,57 +785,11 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
         ).fetchone()
     assert row == (
         "899", "application/x-kobo-epub+zip", DEFAULT_UUID, "Page 12", None,
-        f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml",
+        "device-user", f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml",
     )
     assert book_row == (
-        3, "OEBPS/chapter1.xhtml#kobo.1.1",
+        2, "OEBPS/chapter1.xhtml#kobo.1.1",
     )
-
-
-def test_launcher_replaces_downloaded_book_after_successful_save(device):
-    kepub_dir = Path(device.env["KOBO_KEPUB_DIR"])
-    kepub_dir.mkdir(parents=True, exist_ok=True)
-    book_file = kepub_dir / f"{DEFAULT_UUID}.kepub.epub"
-    book_file.write_bytes(b"old-book")
-    download_url = f"{DEFAULT_BASE}/download/23/kepub"
-
-    device.env["KOBO_SQLITE_CHAPTER_ROWS"] = kepub_sqlite_rows()
-    device.env["KOBO_RESULT_ATTEMPTS"] = "1"
-    device.env["KOBO_RESULT_INTERVAL"] = "0"
-    device.env["KOBO_RESULT_RESPONSE"] = "\n".join(
-        [
-            "saved=1",
-            "name=Page 12",
-            "location=OEBPS/chapter1.xhtml",
-            f"download=EPUB|{DEFAULT_BASE}/download/23/epub",
-            f"download=KEPUB|{download_url}",
-        ]
-    )
-
-    result = run_launcher(device)
-
-    assert result.returncode == 0, result.stderr
-    assert book_file.read_bytes() == b"PK-rewritten-book"
-    assert not list(device.addon.glob(".chapter-book.*"))
-    assert download_url in wget_urls(device)
-    calls = qndb_calls(device)
-    assert any(
-        call[:3] == ["-t", "30000", "-s"]
-        and "pfmDoneProcessing" in call
-        and "pfmRescanBooksFull" in call
-        for call in calls
-    )
-    assert any(call[:2] == ["-m", "mwcHome"] for call in calls)
-    toasts = [call[3] for call in calls
-              if call[:3] == ["-m", "mwcToast", "4000"]]
-    assert toasts[-1] == "Book updated; reopen to see chapter"
-
-    writes = [call for call in sqlite_calls(device)
-              if any('UPDATE content SET "___FileSize"' in line
-                     for line in call)]
-    assert len(writes) == 1
-    assert f'"___FileSize" = \'{len(b"PK-rewritten-book")}\'' in "\n".join(
-        writes[0][1:])
 
 
 def test_launcher_does_not_write_database_when_save_incomplete(device):
