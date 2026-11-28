@@ -24,6 +24,10 @@ install -m 0644 "$device/nickelmenu-config" \
 install -m 0755 "$device/init.d-calibre-web-chapters" \
     "$stage/etc/init.d/calibre-web-chapters"
 
+# Kobo extracts KoboRoot.tgz into /. Never archive the staging directory with
+# mktemp's 0700 mode: that would chmod / to 0700 and can break system services.
+find "$stage" -type d -exec chmod 0755 {} +
+
 # Kobo extracts KoboRoot.tgz into /. A deterministic archive makes rebuilds
 # easy to compare.
 tar --sort=name --owner=0 --group=0 --numeric-owner \

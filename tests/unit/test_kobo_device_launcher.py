@@ -856,6 +856,14 @@ def test_build_package_contains_runtime_files_and_init_script(tmp_path):
 
     addon = "./mnt/onboard/.adds/calibre-web-chapters"
     expected_modes = {
+        ".": 0o755,
+        "./etc": 0o755,
+        "./etc/init.d": 0o755,
+        "./mnt": 0o755,
+        "./mnt/onboard": 0o755,
+        "./mnt/onboard/.adds": 0o755,
+        "./mnt/onboard/.adds/nm": 0o755,
+        addon: 0o755,
         "./etc/init.d/calibre-web-chapters": 0o755,
         f"{addon}/add_chapter.sh": 0o755,
         f"{addon}/track_page.sh": 0o755,
