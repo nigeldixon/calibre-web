@@ -160,6 +160,24 @@ http_get() {
     fi
 }
 
+# Download a file to a local path. Used for the rewritten book so the reader's
+# header can resolve the new TOC entry without waiting for a manual sync.
+http_download() {
+    url=$1
+    destination=$2
+    if command_exists wget; then
+        wget -q -O "$destination" "$url" 2>>"$LOG"
+    elif command_exists /usr/bin/wget; then
+        /usr/bin/wget -q -O "$destination" "$url" 2>>"$LOG"
+    elif command_exists /bin/wget; then
+        /bin/wget -q -O "$destination" "$url" 2>>"$LOG"
+    elif command_exists busybox; then
+        busybox wget -q -O "$destination" "$url" 2>>"$LOG"
+    else
+        return 127
+    fi
+}
+
 # Ask the server whether this book is served from this library. This is the
 # device-side allow-list: it avoids opening a browser page that would only
 # report "Book not found". Returns 0 served, 1 not served, 2 unreachable.
@@ -295,6 +313,12 @@ poll_chapter_result() {
                     printf '%s\n' "$response" | sed -n 's/^name=//p' | tail -n 1)
                 CHAPTER_SAVE_LOCATION=$(
                     printf '%s\n' "$response" | sed -n 's/^location=//p' | tail -n 1)
+                CHAPTER_DOWNLOAD_EPUB=$(
+                    printf '%s\n' "$response" |
+                        sed -n 's/^download=EPUB|//p' | tail -n 1)
+                CHAPTER_DOWNLOAD_KEPUB=$(
+                    printf '%s\n' "$response" |
+                        sed -n 's/^download=KEPUB|//p' | tail -n 1)
                 return 0
             fi
         fi
@@ -306,9 +330,9 @@ poll_chapter_result() {
     return 1
 }
 
-# Add a TOC row to the copied device database. The downloaded book file is
-# deliberately untouched: the server rewrite remains the durable source of
-# truth, and the next sync converges with this additive local row.
+# Add an additive TOC row to the device database. The row keeps the chapter
+# list usable immediately; the rewritten book file is replaced afterwards and
+# becomes the durable source of truth for the reader header.
 insert_local_chapter() {
     book_uuid=$1
     book_title=$2
@@ -478,6 +502,73 @@ COMMIT;"
     execute_sql_write "$insert_sql" 2>>"$LOG"
 }
 
+# Synced books live in .kobo/kepub under their Calibre UUID. The extension is
+# not completely stable across firmware versions, so match any filename that
+# starts with the UUID.
+find_book_file() {
+    kepub_dir=${KOBO_KEPUB_DIR:-/mnt/onboard/.kobo/kepub}
+    for name in "$1.kepub.epub" "$1.epub" "$1.kepub" "$1"; do
+        candidate="$kepub_dir/$name"
+        if [ -f "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    for candidate in "$kepub_dir"/"$1"*; do
+        if [ -f "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Replace the downloaded book with the rewritten copy from calibre-web. The
+# DB row keeps IsDownloaded=true; only the cached file size is refreshed so
+# Nickel still recognises the entitlement as the same downloaded book.
+replace_book_file() {
+    book_uuid=$1
+    book_url=$2
+    target=$3
+
+    temp_file="$ADDON_DIR/.chapter-book.$$"
+    http_download "$book_url" "$temp_file" || return 1
+    [ -s "$temp_file" ] || {
+        rm -f "$temp_file" 2>/dev/null || true
+        return 1
+    }
+    magic=$(head -c 2 "$temp_file" 2>/dev/null || printf '')
+    if [ "$magic" != "PK" ]; then
+        rm -f "$temp_file" 2>/dev/null || true
+        return 1
+    fi
+
+    new_size=$(wc -c < "$temp_file" | tr -d ' \n\r\t')
+    case "$new_size" in ''|*[!0-9]*) new_size=0 ;; esac
+    chmod 644 "$temp_file" 2>/dev/null || true
+    mv -f "$temp_file" "$target" || return 1
+
+    if [ "$new_size" -gt 0 ]; then
+        uuid_sql=$(sql_quote "$book_uuid")
+        size_sql=$(sql_quote "$new_size")
+        size_sql_stmt="BEGIN;
+UPDATE content SET \"___FileSize\" = '$size_sql' WHERE ContentID = '$uuid_sql' AND ContentType = 6;
+COMMIT;"
+        execute_sql_write "$size_sql_stmt" 2>>"$LOG" || true
+    fi
+    return 0
+}
+
+# Ask Nickel to reimport the file we just replaced and leave the reader so
+# reopening the book picks up the new chapter header. A full rescan is needed
+# because Nickel caches the TOC labels it imported from the old file.
+refresh_reader() {
+    [ -n "$QNDB" ] || return 0
+    "$QNDB" -t 30000 -s pfmDoneProcessing -m pfmRescanBooksFull >/dev/null 2>&1 ||
+        "$QNDB" -m pfmRescanBooksFull >/dev/null 2>&1 || true
+    "$QNDB" -m mwcHome >/dev/null 2>&1 || true
+}
+
 MODE=${1:-}
 
 find_qndb
@@ -621,7 +712,19 @@ toast "Chapter form opened"
 if poll_chapter_result "$result_url"; then
     if insert_local_chapter "$uuid" "$title" \
             "$CHAPTER_SAVE_NAME" "$CHAPTER_SAVE_LOCATION"; then
-        toast "Chapter mark added to reader"
+        download_url=$CHAPTER_DOWNLOAD_KEPUB
+        [ -n "$download_url" ] || download_url=$CHAPTER_DOWNLOAD_EPUB
+        book_file=$(find_book_file "$uuid")
+        if [ -n "$download_url" ] && [ -n "$book_file" ] &&
+                replace_book_file "$uuid" "$download_url" "$book_file"; then
+            refresh_reader
+            toast "Book updated; reopen to see chapter"
+        elif [ -n "$download_url" ] && [ -n "$book_file" ]; then
+            log "Chapter saved, but the downloaded book file could not be replaced"
+            toast "Saved locally; book file update failed"
+        else
+            toast "Chapter mark added to reader"
+        fi
     else
         log "Chapter was saved, but the local KoboReader.sqlite update failed"
         toast "Saved, but reader chapter list could not be updated"
