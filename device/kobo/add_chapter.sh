@@ -251,6 +251,22 @@ sql_quote() {
     printf '%s' "$1" | sed "s/'/''/g"
 }
 
+# Convert a Kobo content ID or bookmark into the reader's location format. The
+# book row stores "OEBPS/Text/chapter.xhtml#kobo.1.1", while TOC rows store the
+# corresponding content ID "uuid!OEBPS!Text/chapter.xhtml".
+bookmark_to_location() {
+    value=${1%%#*}
+    case "$value" in
+        *'!'*)
+            value=${value#*!}
+            printf '%s' "$value" | sed 's/!/\//g'
+            ;;
+        *)
+            printf '%s' "$value"
+            ;;
+    esac
+}
+
 new_client_id() {
     now=$(date '+%s' 2>/dev/null || printf 0)
     case "$now" in ''|*[!0-9]*) now=0 ;; esac
@@ -445,7 +461,7 @@ END {
     new_id_sql=$(sql_quote "$new_id")
     mime_sql=$(sql_quote "$mime")
     bookmark_sql=$(sql_quote "$bookmark")
-    header_target=${bookmark%%#*}
+    header_target=$(bookmark_to_location "$bookmark")
     header_sql=$(sql_quote "${header_target}#kobo.1.1")
     if [ "$kepub" = "1" ]; then
         adobe_sql=NULL

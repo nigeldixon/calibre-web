@@ -178,7 +178,7 @@ The script downloads the pinned SQLite amalgamation, patches out static-glibc `p
 - The launcher's server check uses `GET /kobo/<token>/chapters/<uuid>?check=1`, which returns `{"served": true}` or `{"served": false}` without opening the form. If the check says the book is not served, sync that book from calibre-web first.
 - A successful form save writes a one-shot, session-scoped marker on the server. The launcher reads it from `GET /kobo/<token>/chapters/<uuid>/result?client=<session>` and then removes it, so a later launch cannot replay a stale mark.
 - The local TOC row is additive: it points at the existing chapter row via `ChapterIDBookmarked` and never rewrites or replaces the downloaded EPUB/KEPUB. If the local insert fails, the server-side TOC rewrite still converges on the next sync.
-- `ChapterIDBookmarked` is Kobo-generated and often looks like `chapter1.xhtml#kobo.1.1`. The server strips `#kobo.*` / `#point(...)` fragments, so the chapter target is the clean path.
+- `ChapterIDBookmarked` is Kobo-generated and often looks like `OEBPS/Text/chapter1.xhtml#kobo.1.1`. TOC rows use the equivalent content ID `uuid!OEBPS!Text/chapter1.xhtml`; the launcher converts between the two when updating the reader header. The server strips `#kobo.*` / `#point(...)` fragments, so the chapter target is the clean path.
 - The title used as `name` prefill is the device's book title; it is only a starting value, not a TOC label.
 - The modal browser needs Wi-Fi. Opening a URL normally makes Nickel connect automatically.
 - If the bundled ARM binary cannot execute on a device, the launcher falls back to any system `sqlite3` or Python `sqlite3` module available.

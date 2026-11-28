@@ -767,8 +767,7 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
     assert "adobe_location, IsEncrypted" in sql
     assert "NULL, 'false', 'true'" in sql
     assert "NumShortcovers = COALESCE(NumShortcovers, 0) + 1" in sql
-    assert "ChapterIDBookmarked = '" + DEFAULT_UUID + \
-        "!OEBPS!chapter1.xhtml#kobo.1.1'" in sql
+    assert "ChapterIDBookmarked = 'OEBPS/chapter1.xhtml#kobo.1.1'" in sql
 
     with sqlite3.connect(device.db) as connection:
         connection.executescript(sql)
@@ -786,7 +785,7 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
         f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml",
     )
     assert book_row == (
-        3, f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml#kobo.1.1",
+        3, "OEBPS/chapter1.xhtml#kobo.1.1",
     )
 
 
