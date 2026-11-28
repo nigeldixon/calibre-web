@@ -13,9 +13,9 @@ The launcher does **not** call any hypothesis-specific server code. It only:
    ```
    /kobo/<token>/chapters/<uuid>?name=<title>&location=<current chapter>&client=<session>
    ```
-6. Waits for the form to report a successful save and confirms it with a toast.
-   The durable chapter is added by the rewritten EPUB/KEPUB on the next sync;
-   the launcher deliberately does not write `KoboReader.sqlite`.
+6. Waits for the form to report a successful save, then adds an additive
+   `ContentType=899` TOC row to `KoboReader.sqlite` so the new chapter is
+   visible in Nickel immediately. The downloaded book file is not changed.
 
 The form is prefilled, so you normally just type the chapter name (e.g. `Page 12`) and press **Save chapter**.
 
@@ -28,7 +28,7 @@ The form is prefilled, so you normally just type the chapter name (e.g. `Page 12
 | Bundled `sqlite3-armv7` | Statically linked SQLite CLI used to read the current book. Stock Kobo firmware has no `sqlite3` command; no extra install is needed. |
 | calibre-web Kobo sync | The `api_endpoint=` line must already point at calibre-web. Generate it from **Profile → Kobo Sync Token → Create/View**. |
 | Book must be synced from calibre-web | Synced books have `ContentID` equal to the Calibre UUID. USB-sideloaded books have a path there and cannot be used with this endpoint. |
-| `wget` | Used for the server-side allow-list check and for polling the save result. If unavailable, the launcher opens the form directly and cannot show the save confirmation. |
+| `wget` | Used for the server-side allow-list check and for polling the save result. If unavailable, the launcher opens the form directly, but the local TOC row cannot be added until the next sync. |
 
 ## Install the complete package
 
@@ -104,8 +104,8 @@ Then safely eject and reboot so NickelMenu and the init script pick up any confi
 3. Tap the reader menu → **Add chapter mark**.
 4. The modal browser opens with the chapter list and a free-text location prefilled from the tracker (or from Kobo's bookmark when no tracker state is available).
 5. Enter the chapter name and, if the listed page is not right, adjust the free-text location.
-6. Press **Save chapter**. The launcher confirms the save with a toast; close the modal with **Quit** when finished.
-7. Run **Sync** on the device. The rewritten EPUB/KEPUB is downloaded via the normal entitlement flow and becomes the durable copy of the same chapter mark. Do not edit `KoboReader.sqlite` manually; doing so can make Nickel drop the downloaded book.
+6. Press **Save chapter**. The launcher detects the save and adds the chapter to the reader's table of contents immediately; close the modal with **Quit** when finished.
+7. Run **Sync** on the device. Nickel uses a two-step entitlement exchange for rewritten books: the book may briefly disappear on the first pass, then it is fetched again on the immediately following sync pass and becomes the durable copy of the same chapter mark.
 
 ## Verify device-side detection
 

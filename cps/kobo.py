@@ -26,6 +26,7 @@ import os
 import posixpath
 import shutil
 import tempfile
+from types import SimpleNamespace
 import uuid
 import zipfile
 from time import gmtime, strftime
@@ -219,6 +220,9 @@ def HandleSyncRequest():
     # We reload the book database so that the user gets a fresh view of the library
     # in case of external changes (e.g: adding a book through Calibre).
     calibre_db.reconnect_db(config, ub.app_DB_path)
+    pending_ids = kobo_sync_status.pending_redownload_ids()
+    synced_ids = kobo_sync_status.synced_book_ids(
+        current_user.id, ub.session, getattr(ub, "KoboSyncedBooks", None))
 
     only_kobo_shelves = current_user.kobo_only_shelves_sync
 
@@ -266,8 +270,26 @@ def HandleSyncRequest():
 
     reading_states_in_new_entitlements = []
     books = changed_entries.limit(SYNC_ITEM_LIMIT).all()
-    books_last_id = books[-1].Books.id if books else -1
+
+    # A rewritten book is offered as Preview first so Nickel drops the old
+    # download. The next request must send it as New so Nickel fetches the
+    # replacement file; include those books even though their timestamp is no
+    # longer newer than the sync cursor.
+    if pending_ids:
+        known_ids = {row.Books.id for row in books}
+        for pending_book in calibre_db.session.query(db.Books)\
+                .filter(db.Books.id.in_(pending_ids)).all():
+            if pending_book.id not in known_ids:
+                books.append(SimpleNamespace(
+                    Books=pending_book,
+                    is_archived=False,
+                    last_modified=None,
+                    date_added=pending_book.timestamp,
+                ))
+
+    books_last_id = max(row.Books.id for row in books) if books else -1
     log.debug("Books to Sync: {}".format(len(books)))
+    cont_sync = False
     for book in books:
         formats = [data.format for data in book.Books.data]
         if 'KEPUB' not in formats and config.config_kepubifypath and 'EPUB' in formats:
@@ -287,16 +309,25 @@ def HandleSyncRequest():
         except AttributeError:
             pass
 
-        is_new = ts_created > sync_token.books_last_created
+        binary_changed = book_binary_changed_with_edit(book.Books)
+        # A book already on the device is an update even when the device's
+        # creation cursor is stale. Otherwise every rewrite after the first
+        # sync would be sent as NewEntitlement and Nickel would drop the
+        # downloaded copy instead of running the Preview/Full re-download.
+        is_new = (ts_created > sync_token.books_last_created
+                  and book.Books.id not in synced_ids)
         archive_timestamp = getattr(book, "last_modified", None)
         archive_changed = bool(
             archive_timestamp and _naive_utc(archive_timestamp) > sync_token.books_last_modified
         )
-        binary_changed = book_binary_changed_with_edit(book.Books)
+        binary_changed_since_sync = book_binary_changed_since(
+            book.Books, sync_token.books_last_modified)
+        pending = book.Books.id in pending_ids
+        force_new = pending and not binary_changed_since_sync
         metadata_only = not is_new and not archive_changed and not binary_changed
         reading_state_changed = kobo_reading_state.last_modified > sync_token.reading_state_last_modified
 
-        if metadata_only:
+        if metadata_only and not pending:
             # ChangedEntitlement invalidates the downloaded file on the device
             # without updating its metadata. A metadata-only edit must use
             # ChangedProductMetadata instead, so the book stays downloaded.
@@ -310,13 +341,21 @@ def HandleSyncRequest():
                 new_reading_state_last_modified = max(new_reading_state_last_modified, kobo_reading_state.last_modified)
                 reading_states_in_new_entitlements.append(book.Books.id)
 
-            if is_new:
+            if force_new:
+                # Second half of the Preview-to-Full exchange. Accessibility
+                # changed on the device, so Nickel downloads the new file.
+                sync_results.append({"NewEntitlement": entitlement})
+                kobo_sync_status.consume_pending_redownload(book.Books.id)
+                log.debug("Kobo: completing pending re-download for book id %s", book.Books.id)
+            elif is_new:
                 sync_results.append({"NewEntitlement": entitlement})
             elif binary_changed and not book.is_archived:
-                # The TOC rewrite changes the file, so the Kobo must fetch it
-                # again. Use the Preview/Full pair that makes it re-download
-                # in place; a bare ChangedEntitlement only removes the book.
-                sync_results.extend(_binary_update_entitlements(entitlement))
+                # ChangedEntitlement drops the old download; the Full message
+                # must wait for the next sync request to trigger re-download.
+                sync_results.append(_preview_update_entitlement(entitlement))
+                kobo_sync_status.mark_pending_redownload(book.Books.id)
+                cont_sync = True
+                log.debug("Kobo: queued Preview re-download for book id %s", book.Books.id)
             else:
                 sync_results.append({"ChangedEntitlement": entitlement})
 
@@ -352,8 +391,10 @@ def HandleSyncRequest():
 
     # no. of books returned
     book_count = changed_entries.count()
-    # last entry:
-    cont_sync = bool(book_count)
+    # Only continue when this page was full. Treating any returned book as a
+    # partial page leaves books_last_created at year one forever on a small
+    # library, so later rewrites keep being classified as new entitlements.
+    cont_sync |= book_count > SYNC_ITEM_LIMIT
     log.debug("Remaining books to Sync: {}".format(book_count))
     # generate reading state data
     changed_reading_states = ub.session.query(ub.KoboReadingState)
@@ -1011,30 +1052,20 @@ def create_book_entitlement(book, archived):
     }
 
 
-def _binary_update_entitlements(entitlement):
-    """Build sync items that re-download a rewritten book under the same id.
+def _preview_update_entitlement(entitlement):
+    """Build the first half of a rewritten-book re-download.
 
     A bare ``ChangedEntitlement`` clears the Kobo's downloaded copy but does
-    not fetch the new file. Kobo does auto-download when a ``NewEntitlement``
-    arrives with a changed ``Accessibility``. The Preview entitlement clears
-    the old file, and the immediately following Full entitlement makes the
-    device fetch the rewritten file without adding a second book.
+    not fetch the new file. Sending ``Accessibility: Preview`` makes the next
+    sync's ``NewEntitlement`` with ``Accessibility: Full`` trigger the fetch.
+    Those two messages must be in separate sync responses.
     """
     preview = deepcopy(entitlement)
     preview_entitlement = preview.setdefault("BookEntitlement", {})
     preview_entitlement["Accessibility"] = "Preview"
     preview_entitlement["IsRemoved"] = False
     preview.pop("ReadingState", None)
-
-    full = deepcopy(entitlement)
-    full_entitlement = full.setdefault("BookEntitlement", {})
-    full_entitlement["Accessibility"] = "Full"
-    full_entitlement["IsRemoved"] = False
-
-    return [
-        {"ChangedEntitlement": preview},
-        {"NewEntitlement": full},
-    ]
+    return {"ChangedEntitlement": preview}
 
 
 def current_time():
