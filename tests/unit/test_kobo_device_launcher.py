@@ -684,62 +684,7 @@ def test_launcher_reports_when_server_is_unreachable(device):
     assert_no_browser_call(device)
 
 
-def kepub_sqlite_rows():
-    return "\n".join(
-        [
-            f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml-0", "899",
-            "application/x-kobo-epub+zip", DEFAULT_UUID, "Dracula",
-            "0", "1", "", "",
-            f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml", "9",
-            "application/xhtml+xml", DEFAULT_UUID, "Dracula",
-            "0", "1", "", "chapter1.xhtml",
-        ]
-    )
-
-
-def test_launcher_adds_local_toc_row_after_successful_save(device):
-    device.db.write_bytes(b"")
-    with sqlite3.connect(device.db) as connection:
-        connection.execute(
-            """
-            CREATE TABLE content (
-                ContentID TEXT PRIMARY KEY,
-                ContentType TEXT,
-                MimeType TEXT,
-                BookID TEXT,
-                BookTitle TEXT,
-                Title TEXT,
-                Attribution TEXT,
-                adobe_location TEXT,
-                IsEncrypted BOOL,
-                FirstTimeReading BOOL,
-                ParagraphBookmarked INTEGER,
-                BookmarkWordOffset INTEGER,
-                VolumeIndex INTEGER,
-                ___NumPages INTEGER,
-                ReadStatus INTEGER,
-                ___UserID TEXT NOT NULL,
-                ___FileOffset INTEGER,
-                ___FileSize INTEGER,
-                ___PercentRead INTEGER,
-                Depth INTEGER,
-                ChapterIDBookmarked TEXT,
-                NumShortcovers INTEGER
-            )
-            """
-        )
-        connection.execute(
-            "INSERT INTO content (ContentID, ContentType, ___UserID, NumShortcovers) "
-            "VALUES (?, '6', '', 2)", (DEFAULT_UUID,))
-        connection.execute(
-            "INSERT INTO content (ContentID, ContentType, ___UserID, VolumeIndex) "
-            "VALUES (?, '899', '', 0)",
-            (f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml-0",))
-        connection.execute(
-            "INSERT INTO content (ContentID, ContentType, ___UserID, VolumeIndex) "
-            "VALUES (?, '9', '', 0)",
-            (f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml",))
-    device.env["KOBO_SQLITE_CHAPTER_ROWS"] = kepub_sqlite_rows()
+def test_launcher_confirms_save_without_writing_kobo_database(device):
     device.env["KOBO_RESULT_ATTEMPTS"] = "2"
     device.env["KOBO_RESULT_INTERVAL"] = "0"
     device.env["KOBO_RESULT_RESPONSE"] = (
@@ -754,39 +699,13 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
 
     toasts = [call[3] for call in qndb_calls(device)
               if call[:3] == ["-m", "mwcToast", "4000"]]
-    assert toasts[-1] == "Chapter mark added to reader"
+    assert toasts[-1] == "Chapter mark saved; run Sync to update the reader"
 
-    writes = [call for call in sqlite_calls(device)
-              if any("INSERT INTO content" in line for line in call)]
-    assert len(writes) == 1
-    sql = "\n".join(writes[0][1:])
-    assert f"'{DEFAULT_UUID}!OEBPS!chapter1.xhtml-1'" in sql
-    assert "899" in sql
-    assert "'Page 12'" in sql
-    assert "NULLIF('" + DEFAULT_UUID + "!OEBPS!chapter1.xhtml','')" in sql
-    assert "adobe_location, IsEncrypted" in sql
-    assert "NULL, 'false', 'true'" in sql
-    assert "NumShortcovers = COALESCE(NumShortcovers, 0) + 1" in sql
-
-    with sqlite3.connect(device.db) as connection:
-        connection.executescript(sql)
-        row = connection.execute(
-            "SELECT ContentType, MimeType, BookID, Title, adobe_location, "
-            "ChapterIDBookmarked FROM content WHERE ContentID = ?",
-            (f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml-1",),
-        ).fetchone()
-        shortcovers = connection.execute(
-            "SELECT NumShortcovers FROM content WHERE ContentID = ?",
-            (DEFAULT_UUID,),
-        ).fetchone()[0]
-    assert row == (
-        "899", "application/x-kobo-epub+zip", DEFAULT_UUID, "Page 12", None,
-        f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml",
-    )
-    assert shortcovers == 3
+    assert not any("INSERT INTO content" in line
+                   for call in sqlite_calls(device) for line in call)
 
 
-def test_launcher_does_not_write_database_when_save_incomplete(device):
+def test_launcher_does_not_confirm_incomplete_save(device):
     device.env["KOBO_RESULT_ATTEMPTS"] = "1"
     device.env["KOBO_RESULT_INTERVAL"] = "0"
     device.env["KOBO_RESULT_RESPONSE"] = "saved=0"
@@ -796,20 +715,19 @@ def test_launcher_does_not_write_database_when_save_incomplete(device):
     assert result.returncode == 0, result.stderr
     assert not any("INSERT INTO content" in line
                    for call in sqlite_calls(device) for line in call)
-    assert not any(call[3] == "Chapter mark added to reader"
+    assert not any(call[3] == "Chapter mark saved; run Sync to update the reader"
                    for call in qndb_calls(device))
 
 
-def test_launcher_writes_local_row_with_python_sqlite_fallback(device):
+def test_launcher_confirms_save_with_python_sqlite_reader(device):
     (device.bin_dir / "sqlite3").unlink()
     for name in (
-        "sh", "date", "mkdir", "sed", "head", "tail", "tr", "od", "rm", "awk",
+        "sh", "date", "mkdir", "sed", "head", "tail", "tr", "od", "rm",
     ):
         source = shutil.which(name, path="/usr/bin:/bin")
         assert source is not None, f"missing host command: {name}"
         (device.bin_dir / name).symlink_to(source)
     device.env["PATH"] = str(device.bin_dir)
-    device.env["KOBO_SQLITE_CHAPTER_ROWS"] = kepub_sqlite_rows()
     device.env["KOBO_RESULT_ATTEMPTS"] = "1"
     device.env["KOBO_RESULT_INTERVAL"] = "0"
     device.env["KOBO_RESULT_RESPONSE"] = (
@@ -819,9 +737,12 @@ def test_launcher_writes_local_row_with_python_sqlite_fallback(device):
 
     assert result.returncode == 0, error_log(device) or result.stderr
     python_log = device.python_log.read_text(encoding="utf-8")
-    assert "executescript" in python_log
-    assert "INSERT INTO content" in python_log
-    assert "'Python mark'" in python_log
+    assert "-- python --" in python_log
+    assert "ContentType=6" in python_log
+    assert "executescript" not in python_log
+    toasts = [call[3] for call in qndb_calls(device)
+              if call[:3] == ["-m", "mwcToast", "4000"]]
+    assert toasts[-1] == "Chapter mark saved; run Sync to update the reader"
 
 
 @pytest.mark.parametrize(

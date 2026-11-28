@@ -449,14 +449,6 @@ class KoboSyncedBooks(Base):
     user_id = Column(Integer, ForeignKey('user.id'))
     book_id = Column(Integer)
 
-
-class KoboPendingRedownload(Base):
-    """A book that needs the second half of the Preview-to-Full sync exchange."""
-    __tablename__ = 'kobo_pending_redownload'
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    user_id = Column(Integer, ForeignKey('user.id'))
-    book_id = Column(Integer)
-
 # The Kobo ReadingState API keeps track of 4 timestamped entities:
 #   ReadingState, StatusInfo, Statistics, CurrentBookmark
 # Which we map to the following 4 tables:

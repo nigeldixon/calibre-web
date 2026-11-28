@@ -558,8 +558,7 @@ def test_kobo_sync_payload_redownloads_rewritten_book_in_place(monkeypatch, tmp_
     library = tmp_path / "library"
     book_file = library / "Author" / "Book" / "book.epub"
     _, _ = _write_epub(book_file)
-    rewritten_at = int(datetime(2024, 1, 11, tzinfo=timezone.utc).timestamp()) - 1
-    os.utime(book_file, (rewritten_at, rewritten_at))
+    os.utime(book_file, (1705000000, 1705000000))
     stat = book_file.stat()
     version = f"{stat.st_mtime_ns}-{stat.st_size}"
 
@@ -688,59 +687,29 @@ def test_kobo_sync_payload_redownloads_rewritten_book_in_place(monkeypatch, tmp_
         "remove_synced_book",
         lambda book_id: removed.append(book_id),
     )
-    pending = set()
-    monkeypatch.setattr(
-        kobo.kobo_sync_status,
-        "pending_redownload_ids",
-        lambda: set(pending),
-    )
-    monkeypatch.setattr(
-        kobo.kobo_sync_status,
-        "mark_pending_redownload",
-        lambda book_id: pending.add(book_id),
-    )
-    monkeypatch.setattr(
-        kobo.kobo_sync_status,
-        "consume_pending_redownload",
-        lambda book_id: pending.discard(book_id),
-    )
 
     response = application.test_client().get(f"/kobo/{token}/v1/library/sync")
 
     assert response.status_code == 200
-    assert response.headers.get("x-kobo-sync") == "continue"
     payload = json.loads(response.get_data(as_text=True))
-    assert len(payload) == 1
+    assert len(payload) == 2
     assert "ChangedEntitlement" in payload[0]
-    assert "NewEntitlement" not in payload[0]
-    assert pending == {9}
+    assert "NewEntitlement" in payload[1]
 
     preview = payload[0]["ChangedEntitlement"]
+    full = payload[1]["NewEntitlement"]
     assert preview["BookEntitlement"]["Accessibility"] == "Preview"
-    assert preview["BookEntitlement"]["Id"] == "book-uuid"
-    assert preview["BookEntitlement"]["RevisionId"] == "book-uuid"
-    assert preview["BookEntitlement"]["IsRemoved"] is False
-    assert preview["BookEntitlement"]["ActivePeriod"]["From"] == preview["BookEntitlement"]["Created"]
-    assert preview["BookMetadata"]["Title"] == "A Book"
-    assert removed == []
-
-    response = application.test_client().get(f"/kobo/{token}/v1/library/sync")
-
-    assert response.status_code == 200
-    payload = json.loads(response.get_data(as_text=True))
-    assert len(payload) == 1
-    assert "NewEntitlement" in payload[0]
-    assert "ChangedEntitlement" not in payload[0]
-    assert pending == set()
-
-    full = payload[0]["NewEntitlement"]
     assert full["BookEntitlement"]["Accessibility"] == "Full"
-    assert full["BookEntitlement"]["Id"] == "book-uuid"
-    assert full["BookEntitlement"]["RevisionId"] == "book-uuid"
-    assert full["BookEntitlement"]["IsRemoved"] is False
-    assert full["BookEntitlement"]["ActivePeriod"]["From"] == full["BookEntitlement"]["Created"]
-    assert full["BookMetadata"]["Title"] == "A Book"
-    assert full["BookMetadata"]["DownloadUrls"][0]["Url"] == (
-        f"http://localhost:8081/kobo/{token}/download/9/epub?v={version}"
-    )
+    for item in (preview, full):
+        entitlement = item["BookEntitlement"]
+        assert entitlement["Id"] == "book-uuid"
+        assert entitlement["RevisionId"] == "book-uuid"
+        assert entitlement["IsRemoved"] is False
+        assert entitlement["ActivePeriod"]["From"] == entitlement["Created"]
+        item_metadata = item["BookMetadata"]
+        assert item_metadata["Title"] == "A Book"
+        assert item_metadata["DownloadUrls"][0]["Url"] == (
+            f"http://localhost:8081/kobo/{token}/download/9/epub?v={version}"
+        )
+
     assert removed == []
