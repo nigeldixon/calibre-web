@@ -503,10 +503,82 @@ def _chapter_form_url(book_uuid):
     )
 
 
+def _chapter_book_details(book, book_formats):
+    """Small, display-only summary for the chapter form."""
+    authors = [
+        str(getattr(author, "name", "")).strip()
+        for author in (getattr(book, "authors", None) or [])
+    ]
+    authors = ", ".join(author for author in authors if author)
+
+    series = ""
+    if getattr(book, "series", None):
+        series = str(get_series(book))
+        series_index = getattr(book, "series_index", None)
+        if isinstance(series_index, (int, float)) and series_index:
+            series = "{} #{}".format(series, series_index)
+
+    publisher = ""
+    if getattr(book, "publishers", None):
+        publisher = str(get_publisher(book) or "")
+
+    language = ""
+    if getattr(book, "languages", None):
+        language = str(get_language(book) or "")
+
+    return {
+        "title": getattr(book, "title", "") or "",
+        "authors": authors or "Unknown",
+        "series": series,
+        "publisher": publisher,
+        "language": language,
+        "formats": ", ".join(sorted({
+            str(getattr(book_format, "format", ""))
+            for book_format in book_formats
+        })),
+        "uuid": str(getattr(book, "uuid", "") or ""),
+    }
+
+
+def _chapter_cover_url(book):
+    return url_for(
+        "kobo.HandleCoverImageRequest",
+        auth_token=get_auth_token(),
+        book_uuid=get_cover_image_id(book),
+        width=180,
+        height=270,
+        isGreyscale="false",
+    )
+
+
+def _chapter_duplicate_warning(toc_entries, target):
+    """Warn when Nickel will hide an older mark at the same location."""
+    if target is None:
+        return ""
+    matches = [
+        entry for entry in (toc_entries or [])
+        if entry.get("path") == target.href
+    ]
+    if not matches:
+        return ""
+    labels = ", ".join(
+        "“{}”".format(entry.get("label") or entry.get("href") or target.href)
+        for entry in matches[:2]
+    )
+    if len(matches) > 2:
+        labels += " and {} more".format(len(matches) - 2)
+    return (
+        "A chapter already exists at this location ({}). Nickel only shows the "
+        "latest chapter at a location, so saving here replaces what you see in "
+        "the reader.".format(labels)
+    )
+
+
 def _chapter_form_response(book_uuid, candidates, name, selected_location,
                            custom_location, book_title="", error=None, status=200,
                            initial_location="", initial_custom_location="",
-                           client=""):
+                           client="", book_info=None, cover_url="",
+                           toc_entries=None, duplicate_warning=""):
     if _wants_chapter_json():
         payload = {
             "success": error is None,
@@ -533,6 +605,10 @@ def _chapter_form_response(book_uuid, candidates, name, selected_location,
         initial_location=initial_location or "",
         initial_custom_location=initial_custom_location or "",
         client=client or "",
+        book_info=book_info or {},
+        cover_url=cover_url,
+        toc_entries=toc_entries or [],
+        duplicate_warning=duplicate_warning,
     ), status)
 
 
@@ -772,6 +848,23 @@ def HandleChapterForm(book_uuid):
         "label": candidate["label"],
     } for candidate in structure.candidates]
 
+    book_info = _chapter_book_details(book, book_formats)
+    cover_url = _chapter_cover_url(book)
+    try:
+        toc_entries = epub_chapters.read_toc_entries(
+            reference["path"], structure=structure)
+    except Exception as exc:
+        log.warning("Kobo chapter form: cannot read current TOC: %s", exc)
+        toc_entries = []
+    duplicate_warning = ""
+
+    def form_response(name, selected_location, custom_location, **kwargs):
+        return _chapter_form_response(
+            book_uuid, candidates, name, selected_location, custom_location,
+            book_title=book.title, book_info=book_info, cover_url=cover_url,
+            toc_entries=toc_entries, duplicate_warning=duplicate_warning,
+            **kwargs)
+
     if request.method == "GET":
         name = request.args.get("name", "").strip()
         raw_location = request.args.get("location", "").strip()
@@ -784,11 +877,11 @@ def HandleChapterForm(book_uuid):
                 custom_location = epub_chapters.target_to_string(target)
                 if _chapter_target_exists(structure, target):
                     selected_location = target.href
+                duplicate_warning = _chapter_duplicate_warning(toc_entries, target)
             except epub_chapters.ChapterLocationError:
                 custom_location = raw_location[:1000]
-        return _chapter_form_response(
-            book_uuid, candidates, name, selected_location, custom_location,
-            book_title=book.title,
+        return form_response(
+            name, selected_location, custom_location,
             initial_location=selected_location,
             initial_custom_location=custom_location,
             client=request.args.get("client", "").strip())
@@ -800,9 +893,8 @@ def HandleChapterForm(book_uuid):
     initial_location = request.form.get("initial_location", "").strip()
     initial_custom_location = request.form.get("initial_location_custom", "").strip()
     if not name or len(name) > 200:
-        return _chapter_form_response(
-            book_uuid, candidates, name[:200], "", "",
-            book_title=book.title,
+        return form_response(
+            name[:200], "", "",
             error="Enter a chapter name (200 characters or fewer).",
             status=400,
             initial_location=initial_location,
@@ -823,9 +915,8 @@ def HandleChapterForm(book_uuid):
     else:
         raw_location = custom_location or selected_location
     if not raw_location or len(raw_location) > 1000:
-        return _chapter_form_response(
-            book_uuid, candidates, name, "", raw_location[:1000],
-            book_title=book.title,
+        return form_response(
+            name, "", raw_location[:1000],
             error="Choose or enter a chapter location.",
             status=400,
             initial_location=initial_location,
@@ -835,10 +926,10 @@ def HandleChapterForm(book_uuid):
     try:
         target = epub_chapters.normalize_location(
             raw_location, structure.opf_dir)
+        duplicate_warning = _chapter_duplicate_warning(toc_entries, target)
     except epub_chapters.ChapterLocationError:
-        return _chapter_form_response(
-            book_uuid, candidates, name, "", raw_location[:1000],
-            book_title=book.title,
+        return form_response(
+            name, "", raw_location[:1000],
             error="That location is not a valid relative chapter path.",
             status=400,
             initial_location=initial_location,
@@ -853,9 +944,9 @@ def HandleChapterForm(book_uuid):
             if len(format_entries) > 1:
                 error = "That location is not a chapter in the {} format.".format(
                     entry["format"])
-            return _chapter_form_response(
-                book_uuid, candidates, name, "", raw_location[:1000],
-                book_title=book.title, error=error, status=400,
+            duplicate_warning = _chapter_duplicate_warning(toc_entries, target)
+            return form_response(
+                name, "", raw_location[:1000], error=error, status=400,
                 initial_location=initial_location,
                 initial_custom_location=initial_custom_location,
                 client=client)
@@ -911,6 +1002,7 @@ def HandleChapterForm(book_uuid):
         location=location,
         formats=[item["format"] for item in rewritten],
         rewritten=rewritten,
+        duplicate_warning=duplicate_warning,
     )
 
 

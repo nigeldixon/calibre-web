@@ -267,6 +267,10 @@ def _prepare(monkeypatch, tmp_path):
         uuid="chapter-book-uuid",
         title="Chapter Book",
         path="Author/Book",
+        authors=[SimpleNamespace(name="Test Author")],
+        publishers=[SimpleNamespace(name="Test Publisher")],
+        series=[SimpleNamespace(name="Test Series")],
+        series_index=2.0,
         last_modified=datetime(2020, 1, 1, tzinfo=timezone.utc),
         data=[SimpleNamespace(
             name="book", format="EPUB", uncompressed_size=999)],
@@ -338,6 +342,29 @@ def test_chapter_form_get_prefills_detected_location(monkeypatch, tmp_path):
     assert 'value="chapter1.xhtml"' in body
     assert 'name="initial_location" value="chapter1.xhtml"' in body
     assert 'name="initial_location_custom" value="chapter1.xhtml"' in body
+
+
+def test_chapter_form_shows_book_details_cover_existing_toc_and_warning(monkeypatch, tmp_path):
+    application, token, path, _, _ = _prepare(monkeypatch, tmp_path)
+    target = kobo.epub_chapters.normalize_location("chapter1.xhtml", "OEBPS")
+    kobo.epub_chapters.rewrite_epub_toc(str(path), "Prior mark", target)
+    client = application.test_client()
+
+    response = client.get(
+        f"/kobo/{token}/chapters/chapter-book-uuid"
+        "?location=OEBPS%2Fchapter1.xhtml")
+
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert 'value="" placeholder="e.g. Page 12"' in body
+    assert "Test Author" in body
+    assert "Test Series #2" in body
+    assert "Test Publisher" in body
+    assert "image.jpg" in body
+    assert "Existing chapters" in body
+    assert "Chapter 1" in body
+    assert "Prior mark" in body
+    assert "Nickel only shows the latest chapter at a location" in body
 
 
 def test_chapter_form_passes_device_session_id_to_hidden_field(monkeypatch, tmp_path):

@@ -253,8 +253,7 @@ def test_launcher_parses_config_and_opens_modal_browser(device):
     assert result.returncode == 0, result.stderr
     expected_url = (
         f"{DEFAULT_BASE}/chapters/{DEFAULT_UUID}"
-        f"?name={encode('Dracula & Co / Page 1')}"
-        f"&location={encode('OEBPS/chapter1.xhtml#kobo.1.1')}"
+        f"?location={encode('OEBPS/chapter1.xhtml#kobo.1.1')}"
     )
     calls = qndb_calls(device)
     assert calls[0][:3] == ["-m", "bwmOpenBrowser", "true"]
@@ -398,8 +397,7 @@ def test_debug_mode_writes_parsed_values_without_opening_browser(device):
     assert "location: chapter1.xhtml#kobo.1.1" in debug_text
     assert (
         f"url:      {DEFAULT_BASE}/chapters/{DEFAULT_UUID}"
-        f"?name={encode('Dracula')}"
-        f"&location={encode('chapter1.xhtml#kobo.1.1')}"
+        f"?location={encode('chapter1.xhtml#kobo.1.1')}"
     ) in debug_text
     assert_no_browser_call(device)
 
@@ -556,8 +554,7 @@ def test_launcher_uses_tracker_chapter_when_state_is_fresh(device):
     assert "ContentType=9" in calls[1][1]
     expected_url = (
         f"{DEFAULT_BASE}/chapters/{DEFAULT_UUID}"
-        f"?name={encode('Dracula')}"
-        f"&location={encode('chapter2.xhtml')}"
+        f"?location={encode('chapter2.xhtml')}"
     )
     assert_browser_url(device, expected_url)
 
@@ -586,8 +583,7 @@ def test_launcher_ignores_stale_tracker_state(device):
     assert len(sqlite_calls(device)) == 1
     expected_url = (
         f"{DEFAULT_BASE}/chapters/{DEFAULT_UUID}"
-        f"?name={encode('Dracula')}"
-        f"&location={encode('chapter1.xhtml#kobo.1.1')}"
+        f"?location={encode('chapter1.xhtml#kobo.1.1')}"
     )
     assert_browser_url(device, expected_url)
 

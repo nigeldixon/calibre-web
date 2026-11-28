@@ -459,3 +459,117 @@ def rewrite_epub_toc(epub_path, name, target, structure=None):
 def _read_member(epub_path, member):
     with zipfile.ZipFile(epub_path) as epub_zip:
         return epub_zip.read(member)
+
+
+def _toc_target(href, toc_member, opf_dir):
+    """Convert an href inside a TOC document to an OPF-relative target."""
+    split = urlsplit(unquote(href or ''))
+    path = _clean_relative_member(split.path, None)
+    toc_dir = posixpath.dirname(toc_member)
+    archive_path = posixpath.normpath(
+        posixpath.join(toc_dir, path) if toc_dir else path)
+    if opf_dir:
+        archive_path = posixpath.relpath(archive_path, start=opf_dir)
+    raw = archive_path
+    if split.fragment:
+        raw = '{}#{}'.format(raw, split.fragment)
+    return normalize_location(raw, None)
+
+
+def read_toc_entries(epub_path, structure=None):
+    """Return the book's current TOC entries in document order.
+
+    EPUB3 nav is preferred; the NCX is used when no nav entries are present.
+    Each entry uses an OPF-relative ``href`` so it can be compared directly
+    with the chapter form's location values.
+    """
+    structure = structure if structure is not None else read_epub_structure(epub_path)
+    entries = []
+
+    if structure.nav_path:
+        try:
+            tree = etree.fromstring(
+                _read_member(epub_path, structure.nav_path), parser=_safe_parser)
+        except (KeyError, etree.XMLSyntaxError, ValueError):
+            tree = None
+        if tree is not None:
+            navs = tree.xpath(
+                '//x:nav[@epub:type="toc"]', namespaces=XHTML_NSMAP)
+            if not navs:
+                navs = [
+                    element for element in tree.iter()
+                    if _localname(element) == 'nav'
+                    and any(
+                        _localname(attr) == 'type' and value == 'toc'
+                        for attr, value in element.attrib.items()
+                    )
+                ]
+            if navs:
+                anchors = navs[0].xpath('.//x:a[@href]', namespaces=XHTML_NSMAP)
+                if not anchors:
+                    anchors = [
+                        element for element in navs[0].iter()
+                        if _localname(element) == 'a'
+                        and any(_localname(attr) == 'href' for attr in element.attrib)
+                    ]
+                for anchor in anchors:
+                    href = next(
+                        (value for attr, value in anchor.attrib.items()
+                         if _localname(attr) == 'href'), '')
+                    try:
+                        target = _toc_target(
+                            href, structure.nav_path, structure.opf_dir)
+                    except (ChapterLocationError, ValueError):
+                        continue
+                    entries.append({
+                        'label': _text_content(anchor) or target.href,
+                        'href': target_to_string(target),
+                        'path': target.href,
+                    })
+
+    if entries:
+        return entries
+
+    if structure.ncx_path:
+        try:
+            tree = etree.fromstring(
+                _read_member(epub_path, structure.ncx_path), parser=_safe_parser)
+        except (KeyError, etree.XMLSyntaxError, ValueError):
+            return []
+        nav_points = tree.xpath('//ncx:navPoint', namespaces=NCX_NSMAP)
+        if not nav_points:
+            nav_points = [
+                element for element in tree.iter()
+                if _localname(element) == 'navPoint'
+            ]
+        for nav_point in nav_points:
+            labels = nav_point.xpath(
+                './ncx:navLabel/ncx:text', namespaces=NCX_NSMAP)
+            if not labels:
+                labels = [
+                    element for element in nav_point.iter()
+                    if _localname(element) == 'text'
+                ]
+            contents = nav_point.xpath('./ncx:content', namespaces=NCX_NSMAP)
+            if not contents:
+                contents = [
+                    element for element in nav_point
+                    if _localname(element) == 'content'
+                ]
+            if not contents:
+                continue
+            href = next(
+                (value for attr, value in contents[0].attrib.items()
+                 if _localname(attr) == 'src'), '')
+            try:
+                target = _toc_target(
+                    href, structure.ncx_path, structure.opf_dir)
+            except (ChapterLocationError, ValueError):
+                continue
+            entries.append({
+                'label': _text_content(labels[0]) if labels else target.href,
+                'href': target_to_string(target),
+                'path': target.href,
+            })
+
+    return entries

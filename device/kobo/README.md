@@ -11,7 +11,7 @@ The launcher does **not** call any hypothesis-specific server code. It only:
 5. Opens a **modal** Nickel browser at:
 
    ```
-   /kobo/<token>/chapters/<uuid>?name=<title>&location=<current chapter>&client=<session>
+   /kobo/<token>/chapters/<uuid>?location=<current chapter>&client=<session>
    ```
 6. Waits for the form to report a successful save, then adds an additive
    `ContentType=899` TOC row to `KoboReader.sqlite` and points the book's
@@ -21,7 +21,7 @@ The launcher does **not** call any hypothesis-specific server code. It only:
    cached chapter labels while the book is open, so the reader list updates
    straight away and the header catches up on reopen/sync.
 
-The form is prefilled, so you normally just type the chapter name (e.g. `Page 12`) and press **Save chapter**.
+The form shows the book's cover, author, series, publisher, language, formats, and its current table of contents under the fields. The chapter name starts empty (device book titles are not useful chapter names); the current location is prefilled. If that location already has a chapter, the form warns that Nickel only displays the latest mark there.
 
 ## Prerequisites
 

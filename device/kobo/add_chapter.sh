@@ -559,7 +559,7 @@ if [ -n "$TRACKER_FRESH" ]; then
 fi
 
 client=$(new_client_id)
-url="$base/chapters/$uuid?name=$(urlencode "$title")&location=$(urlencode "$location")&client=$client"
+url="$base/chapters/$uuid?location=$(urlencode "$location")&client=$client"
 result_url="$base/chapters/$uuid/result?client=$client"
 
 # Debug first, so it also reports books whose ContentID is not a UUID.
