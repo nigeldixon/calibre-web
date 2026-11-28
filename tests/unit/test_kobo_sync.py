@@ -484,7 +484,8 @@ def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch,
     book_file = library / "Author" / "Book" / "book.epub"
     book_file.parent.mkdir(parents=True)
     book_file.write_bytes(b"12345")
-    os.utime(book_file, (1705000000, 1705000000))
+    rewritten_at = int(datetime(2024, 1, 11, tzinfo=timezone.utc).timestamp()) - 1
+    os.utime(book_file, (rewritten_at, rewritten_at))
 
     app.wsgi_app.is_proxied = True
     token = SimpleNamespace(
@@ -525,13 +526,32 @@ def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch,
         "remove_synced_book",
         lambda book_id: removed.append(book_id),
     )
+    pending = set()
+    monkeypatch.setattr(
+        kobo.kobo_sync_status,
+        "pending_redownload_ids",
+        lambda: set(pending),
+    )
+    monkeypatch.setattr(
+        kobo.kobo_sync_status,
+        "mark_pending_redownload",
+        lambda book_id: pending.add(book_id),
+    )
+    monkeypatch.setattr(
+        kobo.kobo_sync_status,
+        "consume_pending_redownload",
+        lambda book_id: pending.discard(book_id),
+    )
 
     sync_results = []
-    monkeypatch.setattr(
-        kobo,
-        "generate_sync_response",
-        lambda sync_token, results, set_cont=False: sync_results.extend(results) or "sync-response",
-    )
+    cont_flags = []
+
+    def capture_response(sync_token, results, set_cont=False):
+        sync_results.extend(results)
+        cont_flags.append(set_cont)
+        return "sync-response"
+
+    monkeypatch.setattr(kobo, "generate_sync_response", capture_response)
 
     book = SimpleNamespace(
         id=42,
@@ -553,24 +573,27 @@ def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch,
         user_id=column("reading.user_id"),
         last_modified=column("reading.last_modified"),
     )
+    books_model = SimpleNamespace(
+        id=column("books.id"),
+        timestamp=column("books.timestamp"),
+        last_modified=column("books.last_modified"),
+    )
 
     def session_query(*args, **kwargs):
         if args and args[0] is reading_state_model:
             return RecordingQuery()
+        if len(args) == 1 and args[0] is books_model:
+            return RecordingQuery(rows=[book])
         return query
 
+    monkeypatch.setattr(kobo, "db", SimpleNamespace(
+        Books=books_model,
+        Data=SimpleNamespace(format=column("books.format")),
+    ))
     monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
         reconnect_db=lambda *args, **kwargs: None,
         session=SimpleNamespace(query=session_query),
         common_filters=lambda **kwargs: column("common_filter"),
-    ))
-    monkeypatch.setattr(kobo, "db", SimpleNamespace(
-        Books=SimpleNamespace(
-            id=column("books.id"),
-            timestamp=column("books.timestamp"),
-            last_modified=column("books.last_modified"),
-        ),
-        Data=SimpleNamespace(format=column("books.format")),
     ))
     monkeypatch.setattr(kobo, "ub", SimpleNamespace(
         app_DB_path="app.db",
@@ -588,22 +611,39 @@ def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch,
         result = _unwrap(kobo.HandleSyncRequest)()
 
     assert result == "sync-response"
-    assert len(sync_results) == 2
+    assert len(sync_results) == 1
     assert "ChangedEntitlement" in sync_results[0]
-    assert "NewEntitlement" in sync_results[1]
+    assert "NewEntitlement" not in sync_results[0]
+    assert cont_flags == [True]
+    assert pending == {42}
 
     preview = sync_results[0]["ChangedEntitlement"]
-    full = sync_results[1]["NewEntitlement"]
     assert preview["BookEntitlement"]["Accessibility"] == "Preview"
-    assert full["BookEntitlement"]["Accessibility"] == "Full"
-    for item in (preview, full):
-        entitlement = item["BookEntitlement"]
-        assert entitlement["Id"] == "binary-uuid"
-        assert entitlement["RevisionId"] == "binary-uuid"
-        assert entitlement["IsRemoved"] is False
-        assert entitlement["ActivePeriod"]["From"] == entitlement["Created"]
-        assert item["BookMetadata"]["Title"] == "Rewritten Book"
+    assert preview["BookEntitlement"]["Id"] == "binary-uuid"
+    assert preview["BookEntitlement"]["RevisionId"] == "binary-uuid"
+    assert preview["BookEntitlement"]["IsRemoved"] is False
+    assert preview["BookEntitlement"]["ActivePeriod"]["From"] == preview["BookEntitlement"]["Created"]
+    assert preview["BookMetadata"]["Title"] == "Rewritten Book"
+    assert token.books_last_created == datetime(2024, 1, 1)
+    assert removed == []
 
+    sync_results.clear()
+    with app.test_request_context("/kobo/token/v1/library/sync"):
+        result = _unwrap(kobo.HandleSyncRequest)()
+
+    assert result == "sync-response"
+    assert len(sync_results) == 1
+    assert "NewEntitlement" in sync_results[0]
+    assert "ChangedEntitlement" not in sync_results[0]
+    assert cont_flags == [True, False]
+    assert pending == set()
+
+    full = sync_results[0]["NewEntitlement"]
+    assert full["BookEntitlement"]["Accessibility"] == "Full"
+    assert full["BookEntitlement"]["Id"] == "binary-uuid"
+    assert full["BookEntitlement"]["RevisionId"] == "binary-uuid"
+    assert full["BookEntitlement"]["IsRemoved"] is False
+    assert full["BookEntitlement"]["ActivePeriod"]["From"] == full["BookEntitlement"]["Created"]
     version = "{}-{}".format(book_file.stat().st_mtime_ns, book_file.stat().st_size)
     assert full["BookMetadata"]["DownloadUrls"][0]["Url"] == "download?v={}".format(version)
     assert removed == []
