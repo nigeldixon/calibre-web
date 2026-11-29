@@ -37,16 +37,6 @@ def add_synced_books(book_id):
         ub.session_commit()
 
 
-# Books already delivered to this user. The device's ``books_last_created``
-# cursor can stay at year one when pagination is active, so timestamp alone is
-# not enough to decide whether an update is a brand-new entitlement.
-def synced_book_ids(user_id, session, model):
-    if session is None or model is None:
-        return set()
-    return {row.book_id for row in
-            session.query(model.book_id).filter(model.user_id == user_id)}
-
-
 # Track the gap between the two Kobo entitlement messages needed to replace a
 # downloaded file: Preview clears it, then the next sync sends Full to fetch it.
 def _filter_device(query, model, device_key):

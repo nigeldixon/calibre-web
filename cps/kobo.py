@@ -233,8 +233,6 @@ def HandleSyncRequest():
     calibre_db.reconnect_db(config, ub.app_DB_path)
     pending_device = pending_redownload_device_key()
     pending_ids = kobo_sync_status.pending_redownload_ids(pending_device)
-    synced_ids = kobo_sync_status.synced_book_ids(
-        current_user.id, ub.session, getattr(ub, "KoboSyncedBooks", None))
 
     only_kobo_shelves = current_user.kobo_only_shelves_sync
 
@@ -322,12 +320,10 @@ def HandleSyncRequest():
             ts_created = max(ts_created, date_added)
 
         binary_changed = book_binary_changed_with_edit(book.Books)
-        # A book already on the device is an update even when the device's
-        # creation cursor is stale. Otherwise every rewrite after the first
-        # sync would be sent as NewEntitlement and Nickel would drop the
-        # downloaded copy instead of running the Preview/Full re-download.
-        is_new = (ts_created > sync_token.books_last_created
-                  and book.Books.id not in synced_ids)
+        # The creation cursor belongs to this device's sync token, so it is the
+        # authority for whether the book is new *here*. A user-wide delivered
+        # ledger would suppress NewEntitlement on a second/reset device.
+        is_new = ts_created > sync_token.books_last_created
         archive_timestamp = getattr(book, "last_modified", None)
         archive_changed = bool(
             archive_timestamp and _naive_utc(archive_timestamp) > sync_token.books_last_modified

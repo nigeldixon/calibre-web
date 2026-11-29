@@ -532,7 +532,9 @@ def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch,
     app.wsgi_app.is_proxied = True
     token = SimpleNamespace(
         books_last_modified=datetime(2024, 1, 1),
-        books_last_created=datetime(2024, 1, 1),
+        # This device already received the book before the rewrite; only its
+        # modification cursor is behind.
+        books_last_created=datetime(2024, 1, 10),
         books_last_id=-1,
         reading_state_last_modified=datetime(2024, 1, 1),
     )
@@ -680,9 +682,9 @@ def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch,
     assert preview["BookEntitlement"]["IsRemoved"] is False
     assert preview["BookEntitlement"]["ActivePeriod"]["From"] == preview["BookEntitlement"]["Created"]
     assert preview["BookMetadata"]["Title"] == "Rewritten Book"
-    # The device still reports a stale creation cursor, but the synced-ledger
-    # check prevents this rewrite from being sent as a NewEntitlement.
-    assert token.books_last_created == datetime(2024, 1, 1)
+    # The device already knew the book before the rewrite, so only its
+    # modification cursor is behind and the Preview/Full exchange is used.
+    assert token.books_last_created == datetime(2024, 1, 10)
     assert removed == []
 
     sync_results.clear()
@@ -706,6 +708,128 @@ def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch,
     assert full["BookMetadata"]["DownloadUrls"][0]["Url"] == "download?v={}".format(version)
     assert removed == []
     assert token.books_last_modified == datetime(2024, 1, 11)
+    assert token.books_last_created == datetime(2024, 1, 10)
+
+
+def test_fresh_device_gets_new_entitlement_despite_user_synced_ledger(monkeypatch, app, tmp_path):
+    """A second/reset device must download books its token has never seen."""
+    library = tmp_path / "library"
+    book_file = library / "Author" / "Book" / "book.epub"
+    book_file.parent.mkdir(parents=True)
+    book_file.write_bytes(b"12345")
+    old_mtime = int(datetime(2024, 1, 9, tzinfo=timezone.utc).timestamp())
+    os.utime(book_file, (old_mtime, old_mtime))
+
+    app.wsgi_app.is_proxied = True
+    token = SimpleNamespace(
+        books_last_modified=datetime(2024, 1, 1),
+        books_last_created=datetime(1, 1, 1),
+        books_last_id=-1,
+        reading_state_last_modified=datetime(2024, 1, 1),
+    )
+    monkeypatch.setattr(
+        kobo,
+        "SyncToken",
+        SimpleNamespace(SyncToken=SimpleNamespace(from_headers=lambda headers: token)),
+    )
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(
+        role_download=lambda: True,
+        id=7,
+        kobo_only_shelves_sync=False,
+        name="tester",
+    ))
+    monkeypatch.setattr(kobo.config, "get_book_path", lambda: str(library))
+    monkeypatch.setattr(kobo.config, "config_kepubifypath", False, raising=False)
+    monkeypatch.setattr(kobo, "get_download_url_for_book", lambda *args, **kwargs: "download-url")
+    monkeypatch.setattr(kobo, "get_or_create_reading_state",
+                        lambda book_id: SimpleNamespace(last_modified=datetime.min))
+    monkeypatch.setattr(kobo, "get_metadata", lambda book: {
+        "Title": "Book",
+        "RevisionId": book.uuid,
+        "DownloadUrls": [],
+    })
+    monkeypatch.setattr(kobo, "sync_shelves", lambda *args, **kwargs: None)
+    monkeypatch.setattr(kobo.kobo_sync_status, "add_synced_books", lambda book_id: None)
+    monkeypatch.setattr(kobo.kobo_sync_status, "pending_redownload_ids",
+                        lambda device_key=None: set())
+    sync_results = []
+    monkeypatch.setattr(
+        kobo,
+        "generate_sync_response",
+        lambda sync_token, results, set_cont=False: sync_results.extend(results) or "sync-response",
+    )
+
+    book = SimpleNamespace(
+        id=42,
+        uuid="fresh-device-uuid",
+        timestamp=datetime(2024, 1, 10),
+        last_modified=datetime(2024, 1, 11),
+        path="Author/Book",
+        data=[SimpleNamespace(name="book", format="EPUB", uncompressed_size=5)],
+    )
+    row = SimpleNamespace(
+        Books=book,
+        is_archived=False,
+        last_modified=None,
+        date_added=datetime(2024, 1, 10),
+    )
+    query = RecordingQuery(rows=[row], count=0)
+    reading_state_model = SimpleNamespace(
+        book_id=column("reading.book_id"),
+        user_id=column("reading.user_id"),
+        last_modified=column("reading.last_modified"),
+    )
+    synced_model = SimpleNamespace(
+        book_id=column("synced.book_id"),
+        user_id=column("synced.user_id"),
+    )
+    books_model = SimpleNamespace(
+        id=column("books.id"),
+        timestamp=column("books.timestamp"),
+        last_modified=column("books.last_modified"),
+    )
+
+    def session_query(*args, **kwargs):
+        if len(args) == 1 and args[0] is books_model:
+            return RecordingQuery(rows=[book])
+        return query
+
+    def ub_query(*args, **kwargs):
+        # The account-level ledger says another device already got this book.
+        if args and args[0] is synced_model.book_id:
+            return RecordingQuery(rows=[SimpleNamespace(book_id=42)])
+        return RecordingQuery()
+
+    monkeypatch.setattr(kobo, "db", SimpleNamespace(
+        Books=books_model,
+        Data=SimpleNamespace(format=column("books.format")),
+    ))
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        reconnect_db=lambda *args, **kwargs: None,
+        session=SimpleNamespace(query=session_query),
+        common_filters=lambda **kwargs: column("common_filter"),
+    ))
+    monkeypatch.setattr(kobo, "ub", SimpleNamespace(
+        app_DB_path="app.db",
+        session=SimpleNamespace(query=ub_query),
+        KoboSyncedBooks=synced_model,
+        ArchivedBook=SimpleNamespace(
+            book_id=column("archived.book_id"),
+            user_id=column("archived.user_id"),
+            last_modified=column("archived.last_modified"),
+            is_archived=column("archived.is_archived"),
+        ),
+        KoboReadingState=reading_state_model,
+    ))
+
+    with app.test_request_context("/kobo/token/v1/library/sync"):
+        result = _unwrap(kobo.HandleSyncRequest)()
+
+    assert result == "sync-response"
+    assert len(sync_results) == 1
+    assert "NewEntitlement" in sync_results[0]
+    assert "ChangedProductMetadata" not in sync_results[0]
+    assert sync_results[0]["NewEntitlement"]["BookEntitlement"]["Id"] == "fresh-device-uuid"
     assert token.books_last_created == datetime(2024, 1, 10)
 
 
