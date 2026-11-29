@@ -425,6 +425,27 @@ def test_add_nav_entry_accepts_unprefixed_nav_and_creates_list():
     assert [link.text for link in links] == ["Page 1"]
 
 
+def test_multi_token_epub_type_nav_is_rewritten_and_listed(tmp_path):
+    nav = NAV.replace('epub:type="toc"', 'epub:type="toc landmarks"')
+    epub_path = tmp_path / "multi-token.epub"
+    _write_epub(epub_path, nav=nav, ncx=None)
+    structure = epub_chapters.read_epub_structure(epub_path)
+    target = epub_chapters.normalize_location("chapter2.xhtml", "OEBPS")
+
+    rewritten = epub_chapters.rewrite_epub_toc(
+        epub_path, "Mark", target, structure=structure)
+
+    assert rewritten == ["OEBPS/nav.xhtml"]
+    tree = etree.fromstring(
+        _read(epub_path, "OEBPS/nav.xhtml").encode("utf-8"),
+        parser=epub_chapters._safe_parser)
+    links = tree.xpath("//x:nav//x:a", namespaces=epub_chapters.XHTML_NSMAP)
+    assert [link.get("href") for link in links] == ["chapter1.xhtml", "chapter2.xhtml"]
+    assert [link.text for link in links] == ["Chapter 1", "Mark"]
+    entries = epub_chapters.read_toc_entries(epub_path, structure=structure)
+    assert [entry["path"] for entry in entries] == ["chapter1.xhtml", "chapter2.xhtml"]
+
+
 def test_add_nav_entry_returns_none_without_nav():
     data = b'<html xmlns="http://www.w3.org/1999/xhtml"><body></body></html>'
 

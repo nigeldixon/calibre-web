@@ -293,6 +293,19 @@ def _namespace(element):
     return etree.QName(element).namespace
 
 
+def _has_type_token(element, token):
+    """Match one whitespace-separated ``epub:type`` token, local-name style.
+
+    EPUBCheck parses ``epub:type`` as ``NMTOKENS``, so ``toc landmarks`` is a
+    valid TOC nav. The namespace-agnostic fallback also covers books that omit
+    the EPUB namespace declaration on the attribute.
+    """
+    for attr, value in element.attrib.items():
+        if _localname(attr) == 'type' and token in _WS_RE.split((value or '').strip()):
+            return True
+    return False
+
+
 def _relative_target(toc_member, target_path, fragment):
     toc_dir = posixpath.dirname(toc_member)
     path = posixpath.relpath(target_path, start=toc_dir or '.')
@@ -320,18 +333,10 @@ def _serialize(tree):
 def add_nav_entry(data, target_href, name):
     """Append a chapter to an EPUB3 nav document, or return ``None``."""
     tree = etree.fromstring(data, parser=_safe_parser)
-    navs = tree.xpath(
-        '//x:nav[@epub:type="toc"]', namespaces=XHTML_NSMAP)
-    if not navs:
-        navs = [
-            element for element in tree.iter()
-            if _localname(element) == 'nav'
-            and any(
-                _localname(attr) == 'type'
-                and value == 'toc'
-                for attr, value in element.attrib.items()
-            )
-        ]
+    navs = [
+        element for element in tree.iter()
+        if _localname(element) == 'nav' and _has_type_token(element, 'toc')
+    ]
     if not navs:
         return None
 
@@ -523,17 +528,10 @@ def read_toc_entries(epub_path, structure=None):
         except (KeyError, etree.XMLSyntaxError, ValueError):
             tree = None
         if tree is not None:
-            navs = tree.xpath(
-                '//x:nav[@epub:type="toc"]', namespaces=XHTML_NSMAP)
-            if not navs:
-                navs = [
-                    element for element in tree.iter()
-                    if _localname(element) == 'nav'
-                    and any(
-                        _localname(attr) == 'type' and value == 'toc'
-                        for attr, value in element.attrib.items()
-                    )
-                ]
+            navs = [
+                element for element in tree.iter()
+                if _localname(element) == 'nav' and _has_type_token(element, 'toc')
+            ]
             if navs:
                 anchors = navs[0].xpath('.//x:a[@href]', namespaces=XHTML_NSMAP)
                 if not anchors:
