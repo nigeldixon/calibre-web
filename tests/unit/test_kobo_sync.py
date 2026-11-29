@@ -3,6 +3,7 @@ import os
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import scoped_session, sessionmaker
 from sqlalchemy.sql.expression import column
@@ -87,6 +88,88 @@ def test_pending_redownload_state_is_scoped_to_device(monkeypatch):
 
     kobo_sync_status.consume_pending_redownload(42, "token-a:device-1")
     assert kobo_sync_status.pending_redownload_ids("token-a:device-1") == set()
+    session.remove()
+
+
+def test_pending_redownload_helpers_ignore_missing_dependencies(monkeypatch):
+    monkeypatch.setattr(kobo_sync_status, "current_user", SimpleNamespace(id=7))
+    monkeypatch.setattr(ub, "session", None, raising=False)
+    monkeypatch.setattr(ub, "KoboPendingRedownload", None, raising=False)
+
+    assert kobo_sync_status.pending_redownload_ids("token-a:device-1") == set()
+    kobo_sync_status.mark_pending_redownload(42, "token-a:device-1")
+    kobo_sync_status.consume_pending_redownload(42, "token-a:device-1")
+
+
+def test_filter_device_handles_optional_device_columns():
+    query = object()
+
+    assert kobo_sync_status._filter_device(query, None, None) is query
+    assert kobo_sync_status._filter_device(
+        query, SimpleNamespace(), "token-a:device-1") is query
+
+
+def test_chapter_duplicate_warning_handles_missing_and_many_matches():
+    assert kobo._chapter_duplicate_warning([], None) == ""
+
+    target = kobo.epub_chapters.ChapterTarget("chapter1.xhtml", "")
+    entries = [
+        {"path": "chapter1.xhtml", "label": "First"},
+        {"path": "chapter1.xhtml", "label": "Second"},
+        {"path": "chapter1.xhtml", "label": "Third"},
+        {"path": "chapter1.xhtml", "label": "Fourth"},
+    ]
+
+    warning = kobo._chapter_duplicate_warning(entries, target)
+
+    assert "First" in warning
+    assert "Second" in warning
+    assert "and 2 more" in warning
+
+
+def test_chapter_target_for_structure_keeps_fragment_on_filename_match():
+    target = kobo.epub_chapters.ChapterTarget("chapter1.xhtml", "page5")
+    structure = SimpleNamespace(
+        opf_dir="OEBPS",
+        candidates=[{
+            "href": "Text/chapter1.xhtml",
+            "path": "OEBPS/Text/chapter1.xhtml",
+        }],
+    )
+
+    resolved = kobo._chapter_target_for_structure(target, structure)
+
+    assert resolved.href == "Text/chapter1.xhtml"
+    assert resolved.fragment == "page5"
+
+
+def test_chapter_target_for_structure_rejects_unsafe_manifest_href():
+    target = kobo.epub_chapters.ChapterTarget("chapter1.xhtml", "")
+    structure = SimpleNamespace(
+        opf_dir="OEBPS",
+        candidates=[{
+            "href": "http://example.test/chapter1.xhtml",
+            "path": "OEBPS/remote/chapter1.xhtml",
+        }],
+    )
+
+    assert kobo._chapter_target_for_structure(target, structure) is None
+
+
+def test_mark_pending_redownload_ignores_duplicates(monkeypatch):
+    engine = create_engine("sqlite://")
+    ub.Base.metadata.create_all(
+        engine, tables=[ub.KoboPendingRedownload.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    monkeypatch.setattr(ub, "session", session)
+    monkeypatch.setattr(
+        kobo_sync_status, "current_user", SimpleNamespace(id=7))
+
+    kobo_sync_status.mark_pending_redownload(42, "token-a:device-1")
+    kobo_sync_status.mark_pending_redownload(42, "token-a:device-1")
+
+    assert kobo_sync_status.pending_redownload_ids("token-a:device-1") == {42}
+    assert session.query(ub.KoboPendingRedownload).count() == 1
     session.remove()
 
 
@@ -521,7 +604,11 @@ def test_metadata_only_edit_sends_changed_product_metadata_without_entitlement(m
     assert token.books_last_modified == datetime(2024, 1, 2)
 
 
-def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch, app, tmp_path):
+@pytest.mark.parametrize("pending_already_selected", [True, False], ids=["selected", "appended"])
+@pytest.mark.parametrize("book_timestamp", [
+    datetime(2024, 1, 10), None], ids=["timestamp", "no-timestamp"])
+def test_binary_rewrite_sync_reloads_in_place_without_removing_book(
+        monkeypatch, app, tmp_path, pending_already_selected, book_timestamp):
     library = tmp_path / "library"
     book_file = library / "Author" / "Book" / "book.epub"
     book_file.parent.mkdir(parents=True)
@@ -575,7 +662,9 @@ def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch,
         "remove_synced_book",
         lambda book_id: removed.append(book_id),
     )
-    pending = set()
+    # When the changed-page query omits the rewritten book, the device's
+    # pending marker must still bring it into this sync response.
+    pending = set() if pending_already_selected else {42}
     device_keys = []
     monkeypatch.setattr(
         kobo.kobo_sync_status,
@@ -608,7 +697,7 @@ def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch,
     book = SimpleNamespace(
         id=42,
         uuid="binary-uuid",
-        timestamp=datetime(2024, 1, 10),
+        timestamp=book_timestamp,
         last_modified=datetime(2024, 1, 11),
         path="Author/Book",
         data=[SimpleNamespace(name="book", format="EPUB", uncompressed_size=5)],
@@ -619,7 +708,7 @@ def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch,
         last_modified=None,
         date_added=datetime(2024, 1, 10),
     )
-    query = RecordingQuery(rows=[row], count=0)
+    query = RecordingQuery(rows=[row] if pending_already_selected else [], count=0)
     reading_state_model = SimpleNamespace(
         book_id=column("reading.book_id"),
         user_id=column("reading.user_id"),

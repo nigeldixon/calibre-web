@@ -1,6 +1,7 @@
 """Functional coverage for the Kobo chapter-mark form endpoint."""
 import json
 import os
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -219,6 +220,7 @@ def _install_fakes(monkeypatch, store, library, book, db_state):
     monkeypatch.setattr(
         kobo, "current_user", SimpleNamespace(
             role_edit=lambda: True, role_admin=lambda: False))
+    monkeypatch.setattr(kobo, "get_language", lambda book: "English")
     monkeypatch.setattr(
         kobo_auth,
         "render_title_template",
@@ -271,6 +273,7 @@ def _prepare(monkeypatch, tmp_path):
         publishers=[SimpleNamespace(name="Test Publisher")],
         series=[SimpleNamespace(name="Test Series")],
         series_index=2.0,
+        languages=[SimpleNamespace(name="English")],
         last_modified=datetime(2020, 1, 1, tzinfo=timezone.utc),
         data=[SimpleNamespace(
             name="book", format="EPUB", uncompressed_size=999)],
@@ -363,6 +366,7 @@ def test_chapter_form_shows_book_details_cover_existing_toc_and_warning(monkeypa
     assert "Test Author" in body
     assert "Test Series #2" in body
     assert "Test Publisher" in body
+    assert "English" in body
     assert "image.jpg" in body
     assert body.index('class="cover"') < body.index('class="book-meta"')
     assert '<table class="book-card">' in body
@@ -982,3 +986,259 @@ def test_chapter_api_missing_book_returns_saved_zero_error(monkeypatch, tmp_path
     assert response.headers["Content-Type"].startswith("text/plain")
     assert response.get_data(as_text=True) == (
         "saved=0\nerror=Book not found in this library.\n")
+
+
+def test_chapter_marker_dir_removes_stale_files(monkeypatch, tmp_path):
+    directory = tmp_path / "chapter-markers"
+    directory.mkdir()
+    stale = directory / "stale.json"
+    fresh = directory / "fresh.json"
+    stale.write_text("{}", encoding="utf-8")
+    fresh.write_text("{}", encoding="utf-8")
+    old = time.time() - 90000
+    os.utime(stale, (old, old))
+    monkeypatch.setenv("CALIBRE_WEB_CHAPTER_MARKER_DIR", str(directory))
+
+    assert kobo._chapter_marker_dir() == str(directory)
+    assert not stale.exists()
+    assert fresh.exists()
+
+
+def test_chapter_marker_dir_ignores_unlink_failures(monkeypatch, tmp_path):
+    directory = tmp_path / "chapter-markers"
+    directory.mkdir()
+    stale = directory / "stale.json"
+    stale.write_text("{}", encoding="utf-8")
+    old = time.time() - 90000
+    os.utime(stale, (old, old))
+    monkeypatch.setenv("CALIBRE_WEB_CHAPTER_MARKER_DIR", str(directory))
+    monkeypatch.setattr(kobo.os, "unlink", lambda path: (_ for _ in ()).throw(
+        OSError("cannot unlink")))
+
+    kobo._chapter_marker_dir()
+
+    assert stale.exists()
+
+
+def test_record_chapter_save_cleans_temporary_file_after_failure(monkeypatch, tmp_path):
+    directory = tmp_path / "chapter-markers"
+    monkeypatch.setenv("CALIBRE_WEB_CHAPTER_MARKER_DIR", str(directory))
+    monkeypatch.setattr(kobo, "get_auth_token", lambda: "token")
+    monkeypatch.setattr(kobo.os, "replace", lambda source, target: (_ for _ in ()).throw(
+        RuntimeError("replace failed")))
+
+    with pytest.raises(RuntimeError, match="replace failed"):
+        kobo._record_chapter_save("session-1", "chapter-book-uuid", "Page 1", "chapter1.xhtml")
+
+    assert directory.exists()
+    assert list(directory.iterdir()) == []
+
+
+def test_record_chapter_save_ignores_cleanup_failure(monkeypatch, tmp_path):
+    directory = tmp_path / "chapter-markers"
+    monkeypatch.setenv("CALIBRE_WEB_CHAPTER_MARKER_DIR", str(directory))
+    monkeypatch.setattr(kobo, "get_auth_token", lambda: "token")
+    monkeypatch.setattr(kobo.os, "replace", lambda source, target: (_ for _ in ()).throw(
+        RuntimeError("replace failed")))
+    monkeypatch.setattr(kobo.os, "unlink", lambda path: (_ for _ in ()).throw(
+        OSError("cannot unlink")))
+
+    with pytest.raises(RuntimeError, match="replace failed"):
+        kobo._record_chapter_save("session-1", "chapter-book-uuid", "Page 1", "chapter1.xhtml")
+
+
+def test_read_chapter_save_ignores_unmarked_marker(monkeypatch, tmp_path):
+    directory = tmp_path / "chapter-markers"
+    monkeypatch.setenv("CALIBRE_WEB_CHAPTER_MARKER_DIR", str(directory))
+    monkeypatch.setattr(kobo, "get_auth_token", lambda: "token")
+    marker = Path(kobo._chapter_marker_path("session-1", "chapter-book-uuid"))
+    marker.write_text('{"saved": false}', encoding="utf-8")
+
+    assert kobo._read_chapter_save("session-1", "chapter-book-uuid") == {}
+
+
+def test_book_context_reports_api_errors(monkeypatch, tmp_path):
+    application, _, _, book, _ = _prepare(monkeypatch, tmp_path)
+    original_get_book = kobo.calibre_db.get_book_by_uuid
+    monkeypatch.setattr(kobo.calibre_db, "get_book_by_uuid", lambda book_uuid: None)
+
+    with application.test_request_context():
+        _, response = kobo._get_chapter_book_context("missing-book", allow_missing=False)
+    assert response.status_code == 404
+
+    monkeypatch.setattr(kobo.calibre_db, "get_book_by_uuid", original_get_book)
+    book.data = []
+    with application.test_request_context():
+        _, response = kobo._get_chapter_book_context(
+            "chapter-book-uuid", allow_missing=True)
+    assert response.status_code == 200
+    assert "no EPUB or KEPUB format" in response.get_data(as_text=True)
+
+    book.data = [SimpleNamespace(name="book", format="EPUB", uncompressed_size=999)]
+    book.path = "Missing/Author"
+    with application.test_request_context():
+        _, response = kobo._get_chapter_book_context(
+            "chapter-book-uuid", allow_missing=True)
+    assert response.status_code == 200
+    assert "could not be read" in response.get_data(as_text=True)
+
+
+def test_book_context_ignores_toc_read_failure(monkeypatch, tmp_path):
+    application, _, _, _, _ = _prepare(monkeypatch, tmp_path)
+
+    def fail_toc(*args, **kwargs):
+        raise RuntimeError("bad TOC")
+
+    monkeypatch.setattr(kobo.epub_chapters, "read_toc_entries", fail_toc)
+    with application.test_request_context():
+        context, response = kobo._get_chapter_book_context("chapter-book-uuid")
+
+    assert response is None
+    assert context["toc_entries"] == []
+
+
+def test_chapter_result_requires_edit_rights(monkeypatch, tmp_path):
+    application, token, _, _, _ = _prepare(monkeypatch, tmp_path)
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(
+        role_edit=lambda: False, role_admin=lambda: False))
+    client = application.test_client()
+
+    response = client.get(
+        f"/kobo/{token}/chapters/chapter-book-uuid/result?client=session-1")
+
+    assert response.status_code == 403
+
+
+def test_chapter_result_ignores_marker_cleanup_failure(monkeypatch, tmp_path):
+    application, token, _, _, _ = _prepare(monkeypatch, tmp_path)
+    client = application.test_client()
+    client.post(
+        f"/kobo/{token}/chapters/chapter-book-uuid",
+        data={
+            "name": "Page 12",
+            "location": "chapter1.xhtml",
+            "client": "device-session-3",
+        },
+    )
+    monkeypatch.setattr(kobo.os, "unlink", lambda path: (_ for _ in ()).throw(
+        OSError("cannot unlink")))
+
+    response = client.get(
+        f"/kobo/{token}/chapters/chapter-book-uuid/result"
+        "?client=device-session-3")
+
+    assert response.status_code == 200
+    assert response.get_data(as_text=True).startswith("saved=1\n")
+
+
+def test_chapter_api_requires_edit_rights(monkeypatch, tmp_path):
+    application, token, _, _, _ = _prepare(monkeypatch, tmp_path)
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(
+        role_edit=lambda: False, role_admin=lambda: False))
+    client = application.test_client()
+
+    response = client.post(
+        f"/kobo/{token}/chapters/chapter-book-uuid/api",
+        data={"name": "API mark", "location": "chapter1.xhtml"},
+    )
+
+    assert response.status_code == 200
+    assert response.get_data(as_text=True) == "saved=0\nerror=Forbidden\n"
+
+
+def test_chapter_api_reports_apply_failure(monkeypatch, tmp_path):
+    application, token, _, _, _ = _prepare(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        kobo,
+        "_apply_chapter_save",
+        lambda *args: (None, {"error": "rewrite failed", "status": 500}),
+    )
+    client = application.test_client()
+
+    response = client.post(
+        f"/kobo/{token}/chapters/chapter-book-uuid/api",
+        data={"name": "API mark", "location": "chapter1.xhtml"},
+    )
+
+    assert response.status_code == 200
+    assert response.get_data(as_text=True) == "saved=0\nerror=rewrite failed\n"
+
+
+def test_chapter_api_ignores_marker_recording_failure(monkeypatch, tmp_path):
+    application, token, path, _, _ = _prepare(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        kobo,
+        "_record_chapter_save",
+        lambda *args: (_ for _ in ()).throw(RuntimeError("marker failed")),
+    )
+    client = application.test_client()
+
+    response = client.post(
+        f"/kobo/{token}/chapters/chapter-book-uuid/api",
+        data={
+            "name": "API mark",
+            "location": "chapter1.xhtml",
+            "client": "device-session-api-2",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.get_data(as_text=True) == (
+        "saved=1\nname=API mark\nlocation=chapter1.xhtml\n")
+    assert _last_ncx_src(path) == "chapter1.xhtml"
+
+
+def test_chapter_form_reports_named_book_missing_from_library(monkeypatch, tmp_path):
+    application, token, _, _, _ = _prepare(monkeypatch, tmp_path)
+    monkeypatch.setattr(kobo.calibre_db, "get_book_by_uuid", lambda book_uuid: None)
+    client = application.test_client()
+
+    response = client.get(
+        f"/kobo/{token}/chapters/chapter-book-uuid?name=Missing+Book",
+        headers={"Accept": "application/json"},
+    )
+
+    assert response.status_code == 404
+    assert json.loads(response.get_data(as_text=True)) == {
+        "success": False,
+        "message": "'Missing Book' is not in this calibre-web library. "
+                   "Sync it from calibre-web first.",
+        "book_uuid": "chapter-book-uuid",
+    }
+
+
+def test_chapter_check_reports_book_without_epub_format(monkeypatch, tmp_path):
+    application, token, _, book, _ = _prepare(monkeypatch, tmp_path)
+    book.data = []
+    client = application.test_client()
+
+    response = client.get(
+        f"/kobo/{token}/chapters/chapter-book-uuid?check=1")
+
+    assert response.status_code == 200
+    payload = json.loads(response.get_data(as_text=True))
+    assert payload["served"] is False
+    assert "no EPUB or KEPUB format" in payload["error"]
+
+
+def test_chapter_form_ignores_marker_recording_failure(monkeypatch, tmp_path):
+    application, token, path, _, _ = _prepare(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        kobo,
+        "_record_chapter_save",
+        lambda *args: (_ for _ in ()).throw(RuntimeError("marker failed")),
+    )
+    client = application.test_client()
+
+    response = client.post(
+        f"/kobo/{token}/chapters/chapter-book-uuid",
+        data={
+            "name": "Page 12",
+            "location": "chapter1.xhtml",
+            "client": "device-session-4",
+        },
+    )
+
+    assert response.status_code == 200
+    assert "Chapter mark saved" in response.get_data(as_text=True)
+    assert _last_ncx_src(path) == "chapter1.xhtml"

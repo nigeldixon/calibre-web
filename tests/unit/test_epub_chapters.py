@@ -528,6 +528,89 @@ def test_read_toc_entries_ignores_ncx_comments(tmp_path):
     assert entries[0]["label"] == "Chapter 1"
 
 
+@pytest.mark.parametrize("href", [
+    "",
+    "   ",
+    "/chapter1.xhtml",
+    "http://example.test/chapter1.xhtml",
+])
+def test_resolve_toc_member_rejects_invalid_hrefs(href):
+    with pytest.raises(epub_chapters.ChapterLocationError):
+        epub_chapters._resolve_toc_member(href, "OEBPS/nav.xhtml")
+
+
+def test_resolve_toc_member_requires_a_chapter_name():
+    with pytest.raises(epub_chapters.ChapterLocationError):
+        epub_chapters._resolve_toc_member(".", "nav.xhtml")
+
+
+def test_has_type_token_returns_false_without_a_match():
+    element = etree.fromstring(b"<nav><ol/></nav>")
+
+    assert epub_chapters._has_type_token(element, "toc") is False
+
+
+def test_read_toc_entries_returns_empty_for_malformed_toc_members(tmp_path):
+    epub_path = tmp_path / "malformed-tocs.epub"
+    _write_epub(epub_path, nav="not xml", ncx="not xml")
+    structure = epub_chapters.read_epub_structure(epub_path)
+
+    assert structure.nav_path == "OEBPS/nav.xhtml"
+    assert structure.ncx_path == "OEBPS/toc.ncx"
+    assert epub_chapters.read_toc_entries(epub_path, structure=structure) == []
+
+
+def test_read_toc_entries_accepts_unprefixed_nav_and_skips_bad_hrefs(tmp_path):
+    nav = """<?xml version="1.0" encoding="UTF-8"?>
+<html>
+  <body>
+    <nav type="toc">
+      <ol>
+        <li><a href="../../../outside.xhtml">Outside</a></li>
+        <li><a href="chapter1.xhtml">Chapter 1</a></li>
+      </ol>
+    </nav>
+  </body>
+</html>
+"""
+    epub_path = tmp_path / "unprefixed-nav.epub"
+    _write_epub(epub_path, nav=nav)
+    structure = epub_chapters.read_epub_structure(epub_path)
+
+    entries = epub_chapters.read_toc_entries(epub_path, structure=structure)
+
+    assert [entry["path"] for entry in entries] == ["chapter1.xhtml"]
+    assert entries[0]["label"] == "Chapter 1"
+
+
+def test_read_toc_entries_supports_unprefixed_ncx_fallbacks(tmp_path):
+    ncx = """<?xml version="1.0" encoding="UTF-8"?>
+<ncx version="2005-1">
+  <navMap>
+    <navPoint id="nav1">
+      <navLabel><text>Chapter 1</text></navLabel>
+      <content src="chapter1.xhtml"/>
+    </navPoint>
+    <navPoint id="nav2">
+      <navLabel><text>No content</text></navLabel>
+    </navPoint>
+    <navPoint id="nav3">
+      <navLabel><text>Outside</text></navLabel>
+      <content src="../../../outside.xhtml"/>
+    </navPoint>
+  </navMap>
+</ncx>
+"""
+    epub_path = tmp_path / "unprefixed-ncx.epub"
+    _write_epub(epub_path, nav=None, ncx=ncx)
+    structure = epub_chapters.read_epub_structure(epub_path)
+
+    entries = epub_chapters.read_toc_entries(epub_path, structure=structure)
+
+    assert [entry["path"] for entry in entries] == ["chapter1.xhtml"]
+    assert entries[0]["label"] == "Chapter 1"
+
+
 def test_add_nav_entry_returns_none_without_nav():
     data = b'<html xmlns="http://www.w3.org/1999/xhtml"><body></body></html>'
 
