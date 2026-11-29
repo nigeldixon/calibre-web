@@ -308,7 +308,16 @@ def read_epub_structure(epub_path):
 
 
 def _localname(element):
-    return etree.QName(element).localname
+    """Return a local name for elements/attributes, ignoring other nodes.
+
+    lxml represents comments and processing instructions with a function-valued
+    ``tag``, which ``QName`` cannot parse. TOC documents may contain them, so
+    callers that iterate all nodes need a safe negative result.
+    """
+    tag = getattr(element, 'tag', element)
+    if not isinstance(tag, str):
+        return None
+    return etree.QName(tag).localname
 
 
 def _namespace(element):
