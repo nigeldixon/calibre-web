@@ -250,6 +250,7 @@
       {% endif %}
 
       <form method="post" action="{{ form_action }}">
+        <input type="hidden" name="csrf_token" value="{{ form_security.csrf_token }}">
         <input type="hidden" name="location" value="{{ custom_location or selected_location }}">
         <input type="hidden" name="initial_location" value="{{ initial_location }}">
         <input type="hidden" name="initial_location_custom" value="{{ initial_custom_location }}">

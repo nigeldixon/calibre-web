@@ -44,8 +44,10 @@ from flask import (
     url_for,
     redirect,
     render_template,
-    abort
+    abort,
+    Response
 )
+from flask_wtf.csrf import generate_csrf
 from .cw_login import current_user
 from werkzeug.datastructures import Headers
 from sqlalchemy import func
@@ -600,6 +602,7 @@ def _chapter_form_response(book_uuid, candidates, name, selected_location,
         book_title=book_title,
         error=error,
         form_action=_chapter_form_url(book_uuid),
+        form_security=SimpleNamespace(csrf_token=generate_csrf()),
         initial_location=initial_location or "",
         initial_custom_location=initial_custom_location or "",
         client=client or "",
@@ -754,9 +757,8 @@ def _chapter_device_result_response(data):
     if data.get('saved'):
         lines.append('name=' + str(data.get('name', '')))
         lines.append('location=' + str(data.get('location', '')))
-    response = make_response('\n'.join(lines) + '\n')
-    response.headers['Content-Type'] = 'text/plain; charset=utf-8'
-    return response
+    return Response(
+        '\n'.join(lines) + '\n', content_type='text/plain; charset=utf-8')
 
 
 @csrf.exempt
