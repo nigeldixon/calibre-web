@@ -477,6 +477,19 @@ def test_launcher_skips_unusable_bundled_sqlite(device):
     assert "-- python --" in device.python_log.read_text(encoding="utf-8")
 
 
+def test_launcher_skips_sigill_bundled_sqlite(device):
+    write_stub(
+        device.addon / "sqlite3-armv7",
+        'printf "bundled-sigill\\n" >> "$KOBO_SQLITE_LOG"\nexit 132\n',
+    )
+
+    result = run_launcher(device)
+
+    assert result.returncode == 0, error_log(device) or result.stderr
+    assert "bundled-sigill" in device.sqlite_log.read_text(encoding="utf-8")
+    assert any("ContentType=6" in call[1] for call in sqlite_calls(device))
+
+
 def test_query_uses_book_title_and_prefers_currently_read_book(device):
     device.db.unlink()
     with sqlite3.connect(device.db) as connection:
@@ -830,6 +843,37 @@ def test_tracker_captures_current_book_when_reader_opens(device):
     assert state["uuid"] == DEFAULT_UUID
     assert state["title"] == "Dracula"
     assert state["page"] == "3"
+    assert any("ContentType=6" in call[1] for call in sqlite_calls(device))
+
+
+def test_tracker_falls_back_when_bundled_sqlite_dies_with_sigill(device):
+    write_stub(
+        device.addon / "sqlite3-armv7",
+        'printf "bundled-sigill\\n" >> "$KOBO_SQLITE_LOG"\nexit 132\n',
+    )
+    write_stub(
+        device.bin_dir / "qndb",
+        "\n".join(
+            [
+                'if [ "$1" = "-m" ]; then',
+                '    printf "ReadingView\\n"',
+                "    exit 0",
+                "fi",
+                "printf 'rvPageChanged 4\\n'",
+            ]
+        )
+        + "\n",
+    )
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_tracker(device)
+
+    state = {}
+    for line in (device.addon / "page-state.txt").read_text(encoding="utf-8").splitlines():
+        key, _, value = line.partition("=")
+        state[key] = value
+    assert state["uuid"] == DEFAULT_UUID
+    assert "bundled-sigill" in device.sqlite_log.read_text(encoding="utf-8")
     assert any("ContentType=6" in call[1] for call in sqlite_calls(device))
 
 

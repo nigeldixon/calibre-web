@@ -24,6 +24,7 @@ SUBSCRIBE_TIMEOUT_MS="${KOBO_TRACKER_SUBSCRIBE_TIMEOUT:-5000}"
 STOP_TIMEOUT="${KOBO_TRACKER_STOP_TIMEOUT:-8}"
 SQLITE_BIN=
 SQLITE_PYTHON=
+SQLITE_READY=
 PYTHON_SQLITE_CODE='import sqlite3, sys
 connection = sqlite3.connect(sys.argv[1])
 for row in connection.execute(sys.argv[2]):
@@ -61,26 +62,33 @@ command_exists() {
 }
 
 find_sqlite() {
-    if [ -n "${KOBO_SQLITE:-}" ] && command_exists "$KOBO_SQLITE"; then
-        SQLITE_BIN=$KOBO_SQLITE
-        return
-    fi
-    if command_exists "$BUNDLED_SQLITE"; then
-        SQLITE_BIN=$BUNDLED_SQLITE
-        return
-    fi
-    for candidate in sqlite3 $SYSTEM_SQLITE_PATHS; do
-        if command_exists "$candidate"; then
+    [ -n "$SQLITE_READY" ] && return
+    SQLITE_BIN=
+    SQLITE_PYTHON=
+    # Probe readers instead of trusting the executable bit. The bundled ARM
+    # binary can exist but die with SIGILL on an incompatible device.
+    for candidate in "${KOBO_SQLITE:-}" "$BUNDLED_SQLITE" sqlite3 $SYSTEM_SQLITE_PATHS; do
+        [ -n "$candidate" ] || continue
+        command_exists "$candidate" || continue
+        if "$candidate" "$DB" 'SELECT 1;' >/dev/null 2>>"$LOG"; then
             SQLITE_BIN=$candidate
+            SQLITE_READY=1
             return
         fi
+        status=$?
+        log "SQLite reader $candidate failed probe with status $status"
     done
     for candidate in python2 python python3; do
-        if command_exists "$candidate"; then
+        command_exists "$candidate" || continue
+        if "$candidate" -c "$PYTHON_SQLITE_CODE" "$DB" 'SELECT 1;' \
+                >/dev/null 2>>"$LOG"; then
             SQLITE_PYTHON=$candidate
+            SQLITE_READY=1
             return
         fi
     done
+    log "no working SQLite reader found"
+    SQLITE_READY=1
 }
 
 execute_sql() {
@@ -88,6 +96,8 @@ execute_sql() {
         "$SQLITE_PYTHON" -c "$PYTHON_SQLITE_CODE" "$DB" "$1"
     elif [ -n "$SQLITE_BIN" ]; then
         "$SQLITE_BIN" "$DB" "$1"
+    else
+        return 1
     fi
 }
 

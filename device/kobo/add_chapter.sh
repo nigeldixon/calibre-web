@@ -61,6 +61,17 @@ command_exists() {
     esac
 }
 
+# 126/127 mean the shell could not start the binary. Signal deaths (for
+# example SIGILL 132 from an ARM binary on an unsupported CPU) surface as
+# 128+signal, and must also fall through to the next reader.
+reader_cannot_execute() {
+    case "$1" in
+        126|127) return 0 ;;
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -ge 128 ] 2>/dev/null
+}
+
 find_readers() {
     HAVE_READER=
 
@@ -207,8 +218,8 @@ book_is_served() {
 query_current_book() {
     READER=
     # A valid reader that fails on the query should not be silently replaced
-    # by another implementation. Exit 126/127 means "cannot execute", which is
-    # how shells report an ARM binary running on an incompatible device.
+    # by another implementation. Only "cannot execute" failures (126/127 and
+    # signal deaths such as SIGILL) fall through to the next reader.
     if [ -n "${KOBO_SQLITE:-}" ] && command_exists "$KOBO_SQLITE"; then
         if "$KOBO_SQLITE" "$DB" "$QUERY"; then
             READER=$KOBO_SQLITE
@@ -216,7 +227,7 @@ query_current_book() {
             return 0
         else
             status=$?
-            [ "$status" -eq 126 ] || [ "$status" -eq 127 ] || return "$status"
+            reader_cannot_execute "$status" || return "$status"
         fi
     fi
     if command_exists "$BUNDLED_SQLITE"; then
@@ -226,7 +237,7 @@ query_current_book() {
             return 0
         else
             status=$?
-            [ "$status" -eq 126 ] || [ "$status" -eq 127 ] || return "$status"
+            reader_cannot_execute "$status" || return "$status"
         fi
     fi
     for candidate in sqlite3 $SYSTEM_SQLITE_PATHS; do
@@ -237,7 +248,7 @@ query_current_book() {
             return 0
         else
             status=$?
-            [ "$status" -eq 126 ] || [ "$status" -eq 127 ] || return "$status"
+            reader_cannot_execute "$status" || return "$status"
         fi
     done
     for candidate in python2 python python3; do
