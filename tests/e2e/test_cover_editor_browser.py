@@ -337,8 +337,13 @@ def test_kobo_chapter_form_saves_toc_entry(page: Page, live_server):
             name="Page 3", location="OEBPS/chapter1.xhtml#kobo.1.1")
 
         expect(page.locator("#name")).to_have_value("Page 3")
-        expect(page.locator("#location")).to_have_value("chapter1.xhtml")
-        expect(page.locator("#location_custom")).to_have_value("chapter1.xhtml")
+        expect(page.locator('input[name="location"]')).to_have_value(
+            "chapter1.xhtml")
+        expect(page.locator("input[type=text]")).to_have_count(1)
+        expect(page.locator("#location")).to_have_count(0)
+        expect(page.locator("#location_custom")).to_have_count(0)
+        expect(page.locator(".hint")).to_contain_text(
+            "Marking the current reader location: chapter1.xhtml")
 
         page.locator("#name").fill("Playwright chapter")
         page.get_by_role("button", name="Save chapter").click()
@@ -383,16 +388,20 @@ def test_kobo_chapter_form_rejects_unsafe_location(page: Page, live_server):
     original_epub = epub_path.read_bytes()
 
     try:
-        open_chapter_form(page, live_server["base_url"], token, uuid)
+        open_chapter_form(
+            page, live_server["base_url"], token, uuid,
+            location="../secret.xhtml")
         page.locator("#name").fill("Unsafe chapter")
-        page.locator("#location_custom").fill("../secret.xhtml")
+        expect(page.locator('input[name="location"]')).to_have_value(
+            "../secret.xhtml")
         page.get_by_role("button", name="Save chapter").click()
 
         expect(page.locator(".header")).to_have_text(
             "Add chapter mark", timeout=15000)
         expect(page.locator(".error")).to_contain_text(
             "not a valid relative chapter path")
-        expect(page.locator("#location_custom")).to_have_value("../secret.xhtml")
+        expect(page.locator('input[name="location"]')).to_have_value(
+            "../secret.xhtml")
         assert epub_path.read_bytes() == original_epub
     finally:
         epub_path.write_bytes(original_epub)
