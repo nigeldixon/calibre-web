@@ -786,7 +786,7 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
 
     toasts = [call[3] for call in qndb_calls(device)
               if call[:3] == ["-m", "mwcToast", "4000"]]
-    assert toasts[-1] == "Chapter mark added; reopen to refresh header"
+    assert not any("Chapter mark added" in toast for toast in toasts)
 
     writes = [call for call in sqlite_calls(device)
               if any("INSERT INTO content" in line for line in call)]

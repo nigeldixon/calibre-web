@@ -672,10 +672,8 @@ esac
 # reported through a one-shot marker and added to the device database here,
 # so Nickel sees the new chapter without waiting for a sync.
 if poll_chapter_result "$result_url"; then
-    if insert_local_chapter "$uuid" "$title" \
+    if ! insert_local_chapter "$uuid" "$title" \
             "$CHAPTER_SAVE_NAME" "$CHAPTER_SAVE_LOCATION"; then
-        toast "Chapter mark added; reopen to refresh header"
-    else
         log "Chapter was saved, but the local KoboReader.sqlite update failed"
         toast "Saved, but reader chapter list could not be updated"
     fi
