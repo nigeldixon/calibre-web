@@ -777,6 +777,45 @@ def test_launcher_ignores_stale_tracker_state(device):
     assert_browser_url(device, expected_url)
 
 
+def test_launcher_uses_idle_tracker_state_while_tracker_is_alive(device):
+    tracker = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", "track_page.sh"])
+    try:
+        (device.addon / "track_page.pid").write_text(
+            f"{tracker.pid}\n", encoding="utf-8")
+        (device.addon / "page-state.txt").write_text(
+            "\n".join([
+                "view=ReadingView",
+                "page=14",
+                f"uuid={DEFAULT_UUID}",
+                "title=Dracula",
+                "last_page=14",
+                "max_page=14",
+                "resets=1",
+                f"updated={int(time.time()) - 400}",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        device.env["KOBO_SQLITE_CHAPTER_ROWS"] = "\n".join(
+            ["chapter1.xhtml", "0", "10", "100",
+             "chapter2.xhtml", "10", "10", "100"])
+        device.env["FAKE_LOCATION"] = "OEBPS/chapter1.xhtml#kobo.1.1"
+
+        result = run_launcher(device, "--browser")
+
+        assert result.returncode == 0, result.stderr
+        calls = sqlite_calls(device)
+        assert len(calls) == 2
+        expected_url = (
+            f"{DEFAULT_BASE}/chapters/{DEFAULT_UUID}"
+            f"?location={encode('chapter2.xhtml')}"
+        )
+        assert_browser_url(device, expected_url)
+    finally:
+        tracker.terminate()
+        tracker.wait(timeout=5)
+
+
 def test_tracker_records_page_events_and_chapter_resets(device):
     write_stub(
         device.bin_dir / "qndb",

@@ -20,6 +20,7 @@ BUNDLED_SQLITE="$ADDON_DIR/sqlite3-armv7"
 LOG="$ADDON_DIR/last-error.log"
 DEBUG_LOG="$ADDON_DIR/debug.txt"
 STATE_FILE="$ADDON_DIR/page-state.txt"
+PIDFILE="$ADDON_DIR/track_page.pid"
 SQLITE_BIN=
 SQLITE_PYTHON=
 PYTHON_SQLITE_CODE='import sqlite3, sys
@@ -112,6 +113,36 @@ urlencode() {
 state_value() {
     [ -f "$STATE_FILE" ] || return 0
     sed -n "s/^$1=//p" "$STATE_FILE" 2>/dev/null | tail -n 1
+}
+
+# page-state.txt is only rewritten on view/page events. A live tracker keeps
+# its ReadingView state valid through idle periods, so use its PID file rather
+# than treating "no recent page turn" as stale state.
+tracker_pid_alive() {
+    pid=$1
+    case "$pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$pid" 2>/dev/null || return 1
+    stat_file="/proc/$pid/stat"
+    if [ -r "$stat_file" ]; then
+        state=$(sed -n 's/^.*) \([A-Z]\) .*/\1/p' "$stat_file" 2>/dev/null)
+        [ "$state" = 'Z' ] && return 1
+    fi
+    if [ -r "/proc/$pid/cmdline" ]; then
+        cmdline=$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || return 0
+        case "$cmdline" in
+            *track_page.sh*) ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+tracker_running() {
+    [ -f "$PIDFILE" ] || return 1
+    pid=$(sed -n '1p' "$PIDFILE" 2>/dev/null)
+    tracker_pid_alive "$pid"
 }
 
 # The tracker records KEPUB page-number resets. Each reset means Nickel moved
@@ -686,6 +717,10 @@ if [ "$tracker_view" = "ReadingView" ] && [ -n "$tracker_updated" ]; then
             case "$now" in ''|*[!0-9]*) now=0 ;; esac
             age=$((now - tracker_updated))
             if [ "$age" -ge 0 ] && [ "$age" -le 300 ]; then
+                TRACKER_FRESH=1
+            elif [ "$age" -ge 0 ] && tracker_running; then
+                # The reader can sit idle for longer than five minutes; keep
+                # its last page state while the tracker is still alive.
                 TRACKER_FRESH=1
             fi
             ;;
