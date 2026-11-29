@@ -353,6 +353,8 @@ def test_kobo_chapter_form_saves_toc_entry(page: Page, live_server):
         expect(page.locator(".message")).to_contain_text("Chapter mark saved")
         expect(page.locator("dl")).to_contain_text("Playwright chapter")
         expect(page.locator("dl")).to_contain_text("EPUB")
+        expect(page.locator(".shell")).to_have_count(0)
+        expect(page.get_by_role("link", name="Back to form")).to_have_count(0)
 
         labels = ncx_labels(epub_path)
         assert "Playwright chapter" in labels

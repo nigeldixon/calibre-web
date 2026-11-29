@@ -488,6 +488,8 @@ def test_chapter_post_rewrites_toc_and_marks_binary_change(monkeypatch, tmp_path
     assert "Comic page 3" in body
     assert "next device sync" in body
     assert "window.close()" not in body
+    assert "Back to form" not in body
+    assert "class=\"shell\"" not in body
 
     with zipfile.ZipFile(path) as epub:
         ncx = etree.fromstring(
@@ -845,8 +847,10 @@ def test_successful_post_records_consumable_device_marker(monkeypatch, tmp_path)
             "client": "device-session-1",
         },
     )
+    body = response.get_data(as_text=True)
     assert response.status_code == 200
-    assert "window.close()" in response.get_data(as_text=True)
+    assert "window.close()" not in body
+    assert "Back to form" not in body
 
     result = client.get(
         f"/kobo/{token}/chapters/chapter-book-uuid/result"

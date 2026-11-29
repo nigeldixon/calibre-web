@@ -623,7 +623,6 @@ def _chapter_result_response(book_uuid, ok, message, status=200, **extra):
         "kobo_chapter_result.html",
         ok=ok,
         message=message,
-        back_url=_chapter_form_url(book_uuid),
         **extra
     ), status)
 
@@ -1003,7 +1002,6 @@ def HandleChapterForm(book_uuid):
         formats=[item["format"] for item in rewritten],
         rewritten=rewritten,
         duplicate_warning=duplicate_warning,
-        autoclose=bool(client),
     )
 
 

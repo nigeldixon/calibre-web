@@ -108,7 +108,7 @@ Then safely eject and reboot so NickelMenu and the init script pick up any confi
 2. Read to the place you want to mark. The tracker records page changes while the book is open.
 3. Tap the reader menu → **Add chapter mark**. Alternatively, select text and use the selection menu → **Add chapter mark** to prefill the chapter name with that text.
 4. The modal browser opens with one textbox for the chapter name. The location is carried over invisibly from the current reader page (or from Kobo's bookmark when no tracker state is available).
-5. Change the chapter name if needed, then press **Save chapter**. The launcher detects the save and adds the chapter to the reader's table of contents immediately; the header catches up when you reopen the book or sync. Close the modal with **Quit** when finished.
+5. Change the chapter name if needed, then press **Save chapter**. The launcher detects the save and adds the chapter to the reader's table of contents immediately; the header catches up when you reopen the book or sync. The result page is fire-and-forget: tap the modal browser's own Close control when you are done.
 6. Run **Sync** on the device. Nickel uses a two-step entitlement exchange for rewritten books: the book may briefly disappear on the first pass, then it is fetched again on the immediately following sync pass and becomes the durable copy of the same chapter mark.
 
 ## Verify device-side detection
@@ -185,5 +185,6 @@ The script downloads the pinned SQLite amalgamation, patches out static-glibc `p
 - `ChapterIDBookmarked` is Kobo-generated and often looks like `OEBPS/Text/chapter1.xhtml#kobo.1.1`. The matching TOC row uses `uuid!OEBPS!Text/chapter1.xhtml-1`; path separators after the OPF directory are preserved, and only the trailing number is the TOC depth. The server strips `#kobo.*` / `#point(...)` fragments, so the chapter target is the clean path.
 - The chapter-name textbox is empty unless the selection menu was used; selected text is only a starting value, not the final TOC label.
 - The modal browser needs Wi-Fi. Opening a URL normally makes Nickel connect automatically.
+- Nickel's embedded browser does not allow a page to close itself with `window.close()`, and NickelDBus has no close-browser method. The result page therefore has no auto-close, in-page Close, or Back to form control; use the modal browser's own Close button.
 - If the bundled ARM binary cannot execute on a device, the launcher falls back to any system `sqlite3` or Python `sqlite3` module available.
 - If NickelDBus is not installed, the menu item shows a toast and writes to `last-error.log`; nothing is written to the book.

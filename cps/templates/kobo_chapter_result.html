@@ -5,136 +5,55 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% if ok %}Chapter saved{% else %}Chapter not saved{% endif %}</title>
   <style>
-    * { box-sizing: border-box; }
     html, body {
       margin: 0;
       padding: 0;
-      background: linear-gradient(155deg, #e7f7f8 0%, #f5f2ff 52%, #fff5eb 100%);
+      background: #eef7f8;
       color: #20343a;
       font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
       font-size: 16px;
       line-height: 1.45;
     }
-    body { padding: 12px; }
-    .shell {
-      max-width: 620px;
-      margin: 0 auto;
-      background: #fff;
-      border: 1px solid #a9d2d8;
-      border-radius: 10px;
-      overflow: hidden;
-      box-shadow: 0 3px 12px rgba(0, 77, 90, .14);
-    }
+    body { padding: 18px 16px; }
     .header {
-      padding: 14px 18px;
-      background: linear-gradient(120deg, #006d77, #0081a7);
-      border-bottom: 4px solid #ffb703;
-      color: #fff;
-      font-weight: 700;
+      margin: 0 0 10px;
       font-size: 19px;
+      font-weight: 700;
     }
-    .header.error-header { background: linear-gradient(120deg, #9d3550, #d1495b); }
-    .content { padding: 16px 18px 20px; }
+    .header.error-header { color: #7a1f2b; }
     .message {
-      margin: 0 0 16px;
-      padding: 12px 14px;
-      background: #eaf7ee;
-      border: 1px solid #9ecfb0;
-      border-left: 4px solid #2a9d62;
-      border-radius: 5px;
+      margin: 0;
       color: #1c5738;
       font-weight: 600;
     }
-    .message.error {
-      background: #ffe7e7;
-      border-color: #e3a0a0;
-      border-left-color: #d1495b;
-      color: #7a1f2b;
-    }
+    .message.error { color: #7a1f2b; }
     .warning {
-      margin: 0 0 14px;
-      padding: 10px 12px;
-      background: #fff4d6;
-      border: 1px solid #e8c37a;
-      border-left: 4px solid #f4a261;
-      border-radius: 5px;
+      margin: 12px 0 0;
       color: #6a3d0b;
       font-size: 14px;
     }
     dl { margin: 12px 0 0; }
     dt { font-weight: 700; color: #006d77; margin-top: 8px; }
-    dd { margin: 2px 0 0; color: #20343a; word-break: break-all; }
-    .actions {
-      margin-top: 20px;
-      padding-top: 14px;
-      border-top: 1px solid #cfe3e6;
-    }
-    a.button {
-      display: inline-block;
-      min-width: 150px;
-      min-height: 46px;
-      padding: 10px 20px;
-      border: 1px solid #00545c;
-      border-radius: 6px;
-      background: linear-gradient(#f7ffff, #e6f4f6);
-      color: #00545c;
-      font-weight: 700;
-      text-align: center;
-      text-decoration: none;
-      line-height: 26px;
-    }
-    a.button:active { background: #d6edf0; }
-    .note {
-      margin: 14px 0 0;
-      padding: 9px 11px;
-      background: #eef7ff;
-      border-left: 4px solid #457b9d;
-      border-radius: 4px;
-      color: #3d5b68;
-      font-size: 13px;
-    }
+    dd { margin: 2px 0 0; word-break: break-all; }
   </style>
-  {% if ok and autoclose %}
-    <script>
-      window.setTimeout(function () { window.close(); }, 1200);
-    </script>
-  {% endif %}
 </head>
 <body>
-  <div class="shell">
-    <div class="header{% if not ok %} error-header{% endif %}">{% if ok %}Chapter saved{% else %}Chapter not saved{% endif %}</div>
-    <div class="content">
-      <div class="message{% if not ok %} error{% endif %}">{{ message }}</div>
+  <h1 class="header{% if not ok %} error-header{% endif %}">{% if ok %}Chapter saved{% else %}Chapter not saved{% endif %}</h1>
+  <p class="message{% if not ok %} error{% endif %}">{{ message }}</p>
 
-      {% if duplicate_warning %}
-        <div class="warning">{{ duplicate_warning }}</div>
-      {% endif %}
+  {% if duplicate_warning %}
+    <p class="warning">{{ duplicate_warning }}</p>
+  {% endif %}
 
-      {% if ok %}
-        <dl>
-          <dt>Chapter</dt>
-          <dd>{{ name }}</dd>
-          <dt>Location</dt>
-          <dd>{{ location }}</dd>
-          <dt>Updated formats</dt>
-          <dd>{{ formats|join(', ') }}</dd>
-        </dl>
-        <p class="note">
-          {% if autoclose %}
-            This window will close automatically. If it stays open, tap Close.
-          {% else %}
-            Close this window, then use Sync on the device to download the updated book.
-          {% endif %}
-        </p>
-      {% endif %}
-
-      <div class="actions">
-        {% if autoclose %}
-          <a class="button" href="#" onclick="window.close(); return false;">Close</a>
-        {% endif %}
-        <a class="button" href="{{ back_url }}">Back to form</a>
-      </div>
-    </div>
-  </div>
+  {% if ok %}
+    <dl>
+      <dt>Chapter</dt>
+      <dd>{{ name }}</dd>
+      <dt>Location</dt>
+      <dd>{{ location }}</dd>
+      <dt>Updated formats</dt>
+      <dd>{{ formats|join(', ') }}</dd>
+    </dl>
+  {% endif %}
 </body>
 </html>
