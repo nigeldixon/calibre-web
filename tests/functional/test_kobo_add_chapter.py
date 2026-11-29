@@ -957,7 +957,9 @@ def test_chapter_api_validation_failure_returns_error_and_does_not_rewrite(monke
         data={"name": "", "location": "chapter1.xhtml"},
     )
 
-    assert response.status_code == 400
+    # Application failures use HTTP 200 so minimal wget builds deliver the
+    # line-oriented error body to the device launcher.
+    assert response.status_code == 200
     assert response.headers["Content-Type"].startswith("text/plain")
     body = response.get_data(as_text=True)
     assert body.startswith("saved=0\nerror=")
@@ -976,7 +978,7 @@ def test_chapter_api_missing_book_returns_saved_zero_error(monkeypatch, tmp_path
         f"/kobo/{token}/chapters/missing-book/api"
         "?name=Test&location=chapter1.xhtml")
 
-    assert response.status_code == 404
+    assert response.status_code == 200
     assert response.headers["Content-Type"].startswith("text/plain")
     assert response.get_data(as_text=True) == (
         "saved=0\nerror=Book not found in this library.\n")

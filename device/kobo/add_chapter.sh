@@ -357,6 +357,15 @@ save_chapter_api() {
     api_data=$2
     status=0
     response=$(http_post "$api_url" "$api_data") || status=$?
+
+    # A non-zero wget exit can mean an application-level API failure. If wget
+    # returned a parseable body, use it instead of guessing it was connectivity.
+    if read_chapter_save "$response" ||
+       [ -n "$(chapter_save_error "$response")" ]; then
+        API_RESPONSE=$response
+        return 0
+    fi
+
     if [ "$status" -ne 0 ]; then
         log "wget POST failed with status $status; retrying API as GET"
         response=$(http_get "$api_url?$api_data") || return 1

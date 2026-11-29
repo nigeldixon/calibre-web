@@ -673,7 +673,8 @@ def _get_chapter_book_context(book_uuid, allow_missing=False):
     book = calibre_db.get_book_by_uuid(book_uuid)
     if not book:
         if allow_missing:
-            return None, _chapter_api_response(False, 404, error="Book not found in this library.")
+            return None, _chapter_api_response(
+                False, error="Book not found in this library.")
         return None, _chapter_result_response(
             book_uuid, False, "Book not found in this library.", 404)
 
@@ -681,7 +682,8 @@ def _get_chapter_book_context(book_uuid, allow_missing=False):
         data for data in book.data if data.format in ("EPUB", "KEPUB")]
     if not book_formats:
         if allow_missing:
-            return None, _chapter_api_response(False, 400, error="This book has no EPUB or KEPUB format.")
+            return None, _chapter_api_response(
+                False, error="This book has no EPUB or KEPUB format.")
         return None, _chapter_result_response(
             book_uuid, False, "This book has no EPUB or KEPUB format.", 400)
 
@@ -693,7 +695,8 @@ def _get_chapter_book_context(book_uuid, allow_missing=False):
         except Exception as exc:
             log.error("Kobo chapter form: cannot inspect %s: %s", path, exc)
             if allow_missing:
-                return None, _chapter_api_response(False, 400, error="The book file could not be read.")
+                return None, _chapter_api_response(
+                    False, error="The book file could not be read.")
             return None, _chapter_result_response(
                 book_uuid, False, "The book file could not be read.", 400)
         format_entries.append({
@@ -929,6 +932,8 @@ def _chapter_api_line(value):
 
 
 def _chapter_api_response(saved, status=200, name=None, location=None, error=None):
+    """Line protocol for the device. Defaults to 200 even for save failures so
+    minimal wget builds return the body instead of discarding it on HTTP 4xx."""
     lines = ['saved=1' if saved else 'saved=0']
     if saved:
         lines.append('name=' + _chapter_api_line(name or ''))
@@ -973,7 +978,7 @@ def HandleChapterResult(book_uuid):
 def HandleChapterApi(book_uuid):
     """Device-facing chapter-mark endpoint with compact plain-text responses."""
     if not (current_user.role_edit() or current_user.role_admin()):
-        return _chapter_api_response(False, 403, error="Forbidden")
+        return _chapter_api_response(False, error="Forbidden")
 
     source = request.form if request.method == "POST" else request.args
     name = source.get("name", "").strip()
@@ -986,11 +991,11 @@ def HandleChapterApi(book_uuid):
 
     save, error = _resolve_chapter_save(book_uuid, ctx, name, raw_location)
     if error is not None:
-        return _chapter_api_response(False, error["status"], error=error["error"])
+        return _chapter_api_response(False, error=error["error"])
 
     result, error = _apply_chapter_save(book_uuid, ctx, save)
     if error is not None:
-        return _chapter_api_response(False, error["status"], error=error["error"])
+        return _chapter_api_response(False, error=error["error"])
 
     try:
         _record_chapter_save(client, book_uuid, result["name"], result["location"])

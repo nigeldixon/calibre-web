@@ -124,10 +124,12 @@ def device(tmp_path):
                 '    *--post-data*)',
                 '        printf "%s\\n" "$last" >> "$KOBO_WPOST_LOG"',
                 '        [ "${WGET_POST_UNSUPPORTED:-0}" = "1" ] && exit 1',
+                '        if [ -n "${KOBO_API_RESPONSE:-}" ]; then printf "%s\\n" "$KOBO_API_RESPONSE"; else printf "saved=1\\nname=Native mark\\nlocation=chapter1.xhtml\\n"; fi',
+                '        [ "${WGET_POST_FAIL_WITH_BODY:-0}" = "1" ] && exit 1',
                 '        ;;',
                 'esac',
                 'case "$*" in',
-                '    *--post-data*|*/chapters/*/api?*)',
+                '    */chapters/*/api?*)',
                 '        if [ -n "${KOBO_API_RESPONSE:-}" ]; then printf "%s\\n" "$KOBO_API_RESPONSE"; else printf "saved=1\\nname=Native mark\\nlocation=chapter1.xhtml\\n"; fi',
                 '        ;;',
                 '    */result?*)',
@@ -160,6 +162,7 @@ def device(tmp_path):
             ),
             "KOBO_DIALOG_RESPONSE": "dlgConfirmTextInput Native mark",
             "WGET_EXIT_CODE": "0",
+            "WGET_POST_FAIL_WITH_BODY": "0",
             "KOBO_RESULT_ATTEMPTS": "0",
             "KOBO_RESULT_INTERVAL": "0",
             "KOBO_SQLITE_LOG": str(sqlite_log),
@@ -342,6 +345,22 @@ def test_native_api_failure_is_reported(device):
 
     assert result.returncode == 1
     assert "Chapter could not be saved: Location is required" in error_log(device)
+    assert not any("INSERT INTO content" in line
+                   for call in sqlite_calls(device) for line in call)
+
+
+def test_native_api_error_body_survives_nonzero_wget_exit(device):
+    device.env["KOBO_API_RESPONSE"] = (
+        "saved=0\nerror=That location is not a chapter in this book.")
+    device.env["WGET_POST_FAIL_WITH_BODY"] = "1"
+
+    result = run_launcher(device)
+
+    assert result.returncode == 1
+    assert ("Chapter could not be saved: That location is not a chapter in "
+            "this book.") in error_log(device)
+    assert not any(f"/chapters/{DEFAULT_UUID}/api?" in url
+                   for url in wget_urls(device))
     assert not any("INSERT INTO content" in line
                    for call in sqlite_calls(device) for line in call)
 
