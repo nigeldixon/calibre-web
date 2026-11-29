@@ -8,6 +8,10 @@
 # browser error.
 menu_item :reader :Add chapter mark :cmd_spawn :quiet:/mnt/onboard/.adds/calibre-web-chapters/add_chapter.sh
 
+# Selection menu: use the highlighted text as the chapter-name prefill. The
+# location still comes from the current book/page tracker.
+menu_item :selection :Add chapter mark :cmd_spawn :quiet:/mnt/onboard/.adds/calibre-web-chapters/add_chapter.sh '{1|S|$}'
+
 # Firmware 4.23+ cannot leave the full-screen browser otherwise.
 menu_item :browser :Quit :nickel_misc :home
 

@@ -91,7 +91,7 @@
       font-weight: 700;
       color: #005f6b;
     }
-    input[type="text"], select {
+    input[type="text"] {
       width: 100%;
       min-height: 44px;
       padding: 9px 10px;
@@ -103,18 +103,10 @@
       -webkit-appearance: none;
       appearance: none;
     }
-    input[type="text"]:focus, select:focus {
+    input[type="text"]:focus {
       outline: 2px solid #00a6a6;
       outline-offset: 1px;
       border-color: #007c86;
-    }
-    select {
-      background-image: linear-gradient(45deg, transparent 50%, #007c86 50%),
-                        linear-gradient(135deg, #007c86 50%, transparent 50%);
-      background-position: calc(100% - 18px) 19px, calc(100% - 12px) 19px;
-      background-size: 6px 6px, 6px 6px;
-      background-repeat: no-repeat;
-      padding-right: 34px;
     }
     .hint { margin: 5px 0 0; color: #5a737a; font-size: 13px; }
     .error, .warning {
@@ -258,6 +250,7 @@
       {% endif %}
 
       <form method="post" action="{{ form_action }}">
+        <input type="hidden" name="location" value="{{ custom_location or selected_location }}">
         <input type="hidden" name="initial_location" value="{{ initial_location }}">
         <input type="hidden" name="initial_location_custom" value="{{ initial_custom_location }}">
         {% if client %}
@@ -267,26 +260,11 @@
         <label for="name">Chapter name</label>
         <input id="name" name="name" type="text" maxlength="200"
                value="{{ name }}" placeholder="e.g. Page 12" required>
-
-        <label for="location">Chapter in this book</label>
-        {% if candidates %}
-          <select id="location" name="location">
-            <option value="">Choose a chapter…</option>
-            {% for candidate in candidates %}
-              <option value="{{ candidate.value }}" {% if candidate.value == selected_location %}selected{% endif %}>{{ candidate.label }}</option>
-            {% endfor %}
-          </select>
+        {% if custom_location or selected_location %}
+          <p class="hint">Marking the current reader location: {{ custom_location or selected_location }}</p>
         {% else %}
-          <select id="location" name="location" disabled>
-            <option value="">No chapter list available</option>
-          </select>
+          <p class="hint">Open this form from the reader menu to capture the current location.</p>
         {% endif %}
-        <p class="hint">Comics may not have readable headings; use the field below if the right page is not listed.</p>
-
-        <label for="location_custom">Or type a location</label>
-        <input id="location_custom" name="location_custom" type="text" maxlength="1000"
-               value="{{ custom_location }}" placeholder="OEBPS/chapter1.xhtml#page12">
-        <p class="hint">Paths are relative to the book's OPF folder. Edit this to override the selection above.</p>
 
         <div class="actions">
           <button type="submit">Save chapter</button>

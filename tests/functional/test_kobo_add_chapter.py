@@ -337,9 +337,12 @@ def test_chapter_form_get_prefills_detected_location(monkeypatch, tmp_path):
     body = response.get_data(as_text=True)
     assert "Add chapter mark" in body
     assert 'value="Page 3"' in body
-    assert '<option value="chapter1.xhtml" selected>' in body
-    assert 'id="location_custom" name="location_custom"' in body
-    assert 'value="chapter1.xhtml"' in body
+    assert body.count('name="name" type="text"') == 1
+    assert '<select' not in body
+    assert 'name="location_custom"' not in body
+    assert (
+        '<input type="hidden" name="location" value="chapter1.xhtml">' in body
+    )
     assert 'name="initial_location" value="chapter1.xhtml"' in body
     assert 'name="initial_location_custom" value="chapter1.xhtml"' in body
 
@@ -610,8 +613,10 @@ def test_chapter_form_get_keeps_invalid_prefill_for_editing(monkeypatch, tmp_pat
 
     assert response.status_code == 200
     body = response.get_data(as_text=True)
-    assert 'value="../secret.xhtml"' in body
-    assert '<option value="chapter1.xhtml" selected>' not in body
+    assert (
+        '<input type="hidden" name="location" value="../secret.xhtml">' in body
+    )
+    assert '<select' not in body
 
 
 @pytest.mark.parametrize("data, error", [

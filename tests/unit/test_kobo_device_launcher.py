@@ -261,6 +261,20 @@ def test_launcher_parses_config_and_opens_modal_browser(device):
     assert_browser_url(device, expected_url)
 
 
+def test_launcher_prefills_selected_text_in_form_url(device):
+    selected = 'Page 12 & "the end"'
+
+    result = run_launcher(device, selected)
+
+    assert result.returncode == 0, result.stderr
+    expected_url = (
+        f"{DEFAULT_BASE}/chapters/{DEFAULT_UUID}"
+        f"?name={encode(selected)}"
+        f"&location={encode('chapter1.xhtml#kobo.1.1')}"
+    )
+    assert_browser_url(device, expected_url)
+
+
 def test_launcher_reads_current_book_from_kobo_database(device):
     result = run_launcher(device)
 
@@ -401,6 +415,20 @@ def test_debug_mode_writes_parsed_values_without_opening_browser(device):
     assert_no_browser_call(device)
 
 
+def test_debug_mode_reports_selected_text(device):
+    result = run_launcher(device, "--debug", "Selected heading")
+
+    assert result.returncode == 0, result.stderr
+    debug_text = (device.addon / "debug.txt").read_text(encoding="utf-8")
+    assert "name:     Selected heading" in debug_text
+    assert (
+        f"url:      {DEFAULT_BASE}/chapters/{DEFAULT_UUID}"
+        f"?name={encode('Selected heading')}"
+        f"&location={encode('chapter1.xhtml#kobo.1.1')}"
+    ) in debug_text
+    assert_no_browser_call(device)
+
+
 def test_sideloaded_book_is_rejected_but_debug_still_works(device):
     device.env["FAKE_UUID"] = "/mnt/onboard/ebooks/Dracula.epub"
 
@@ -495,6 +523,10 @@ def test_nickelmenu_config_has_minimal_visible_entries():
     ]
 
     assert f"menu_item :reader :Add chapter mark :cmd_spawn :quiet:{script}" in visible
+    assert (
+        "menu_item :selection :Add chapter mark :cmd_spawn "
+        f":quiet:{script} '{{1|S|$}}'" in visible
+    )
     assert "menu_item :browser :Quit :nickel_misc :home" in visible
     assert not any(":main :" in line for line in visible)
     assert "http://" not in config

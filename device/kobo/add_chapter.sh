@@ -522,7 +522,12 @@ COMMIT;"
     execute_sql_write "$insert_sql" 2>>"$LOG"
 }
 
-MODE=${1:-}
+MODE=
+SELECTED_NAME=
+case "${1:-}" in
+    --debug) MODE=--debug; SELECTED_NAME=${2:-} ;;
+    *) SELECTED_NAME=${1:-} ;;
+esac
 
 find_qndb
 find_readers
@@ -595,7 +600,11 @@ if [ -n "$TRACKER_FRESH" ]; then
 fi
 
 client=$(new_client_id)
-url="$base/chapters/$uuid?location=$(urlencode "$location")&client=$client"
+query="location=$(urlencode "$location")&client=$client"
+if [ -n "$SELECTED_NAME" ]; then
+    query="name=$(urlencode "$SELECTED_NAME")&$query"
+fi
+url="$base/chapters/$uuid?$query"
 result_url="$base/chapters/$uuid/result?client=$client"
 
 # Debug first, so it also reports books whose ContentID is not a UUID.
@@ -607,6 +616,7 @@ if [ "$MODE" = "--debug" ]; then
         printf 'base:     %s\n' "$base"
         printf 'uuid:     %s\n' "$uuid"
         printf 'title:    %s\n' "$title"
+        printf 'name:     %s\n' "$SELECTED_NAME"
         printf 'location: %s\n' "$location"
         printf 'client:   %s\n' "$client"
         printf 'url:      %s\n' "$url"

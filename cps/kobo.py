@@ -794,7 +794,7 @@ def HandleChapterForm(book_uuid):
         abort(403)
 
     check_only = request.method == "GET" and request.args.get("check") == "1"
-    device_title = request.args.get("name", "").strip()
+    device_title = request.args.get("name", "").strip()[:200]
 
     book = calibre_db.get_book_by_uuid(book_uuid)
     if not book:
@@ -864,7 +864,7 @@ def HandleChapterForm(book_uuid):
             **kwargs)
 
     if request.method == "GET":
-        name = request.args.get("name", "").strip()
+        name = device_title
         raw_location = request.args.get("location", "").strip()
         selected_location = ""
         custom_location = ""
