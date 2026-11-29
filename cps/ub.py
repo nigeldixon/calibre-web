@@ -456,6 +456,9 @@ class KoboPendingRedownload(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(Integer, ForeignKey('user.id'))
     book_id = Column(Integer)
+    # Stable auth-token/device-id pair so one Kobo cannot consume another
+    # device's pending Full entitlement.
+    device_id = Column(String, default='')
 
 # The Kobo ReadingState API keeps track of 4 timestamped entities:
 #   ReadingState, StatusInfo, Statistics, CurrentBookmark
@@ -623,6 +626,19 @@ def migrate_remote_auth_token_table(engine, _session):
             trans.commit()
 
 
+def migrate_kobo_pending_redownload_table(engine, _session):
+    try:
+        _session.query(exists().where(KoboPendingRedownload.device_id)).scalar()
+        _session.commit()
+    except exc.OperationalError:  # Existing installs predate device scoping
+        with engine.connect() as conn:
+            trans = conn.begin()
+            conn.execute(text(
+                "ALTER TABLE kobo_pending_redownload "
+                "ADD column 'device_id' String DEFAULT ''"))
+            trans.commit()
+
+
 # Migrate database to current version, has to be updated after every database change. Currently, migration from
 # maybe 4/5 versions back to current should work.
 # Migration is done by checking if relevant columns are existing, and then adding rows with SQL commands
@@ -632,6 +648,7 @@ def migrate_Database(_session):
     migrate_registration_table(engine, _session)
     migrate_user_session_table(engine, _session)
     migrate_remote_auth_token_table(engine, _session)
+    migrate_kobo_pending_redownload_table(engine, _session)
 
 
 def clean_database(_session):

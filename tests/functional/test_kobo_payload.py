@@ -690,20 +690,23 @@ def test_kobo_sync_payload_redownloads_rewritten_book_in_place(monkeypatch, tmp_
         lambda book_id: removed.append(book_id),
     )
     pending = set()
+    device_keys = []
     monkeypatch.setattr(
         kobo.kobo_sync_status,
         "pending_redownload_ids",
-        lambda: set(pending),
+        lambda device_key=None: (device_keys.append(device_key), set(pending))[1],
     )
     monkeypatch.setattr(
         kobo.kobo_sync_status,
         "mark_pending_redownload",
-        lambda book_id: pending.add(book_id),
+        lambda book_id, device_key=None: (
+            device_keys.append(device_key), pending.add(book_id))[1],
     )
     monkeypatch.setattr(
         kobo.kobo_sync_status,
         "consume_pending_redownload",
-        lambda book_id: pending.discard(book_id),
+        lambda book_id, device_key=None: (
+            device_keys.append(device_key), pending.discard(book_id))[1],
     )
 
     response = application.test_client().get(f"/kobo/{token}/v1/library/sync")
@@ -715,6 +718,7 @@ def test_kobo_sync_payload_redownloads_rewritten_book_in_place(monkeypatch, tmp_
     assert "ChangedEntitlement" in payload[0]
     assert "NewEntitlement" not in payload[0]
     assert pending == {9}
+    assert set(device_keys) == {f"{token}:"}
 
     preview = payload[0]["ChangedEntitlement"]
     assert preview["BookEntitlement"]["Accessibility"] == "Preview"

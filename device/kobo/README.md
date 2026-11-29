@@ -43,7 +43,7 @@ location already has a chapter because Nickel only displays the latest mark.
 | Bundled `sqlite3-armv7` | Statically linked SQLite CLI used to read the current book. Stock Kobo firmware has no `sqlite3` command; no extra install is needed. |
 | calibre-web Kobo sync | The `api_endpoint=` line must already point at calibre-web. Generate it from **Profile → Kobo Sync Token → Create/View**. |
 | Book must be synced from calibre-web | Synced books have `ContentID` equal to the Calibre UUID. USB-sideloaded books have a path there and cannot be used with this endpoint. |
-| `wget` | Used for the server-side allow-list check and for posting the native dialog result. BusyBox builds without `--post-data` fall back to a GET request to the same API. The browser fallback also uses `wget` to poll the result marker. |
+| `wget` | Used for the server-side allow-list check and for posting the native dialog result. BusyBox builds without `--post-data` fall back to a GET request to the same API; a failed POST is never retried as GET, because the server may already have appended the TOC entry. The browser fallback also uses `wget` to poll the result marker. |
 
 ## Install the complete package
 
@@ -62,7 +62,8 @@ KOBOeReader/.kobo/KoboRoot.tgz
 Safely eject and reboot. The package installs:
 
 ```text
-etc/init.d/calibre-web-chapters                         <- starts the tracker at boot
+etc/init.d/calibre-web-chapters                         <- starts/stops the tracker
+etc/init.d/on-animator.sh                               <- boot hook that starts the tracker
 mnt/onboard/.adds/nm/calibre-web-chapters               <- NickelMenu config
 mnt/onboard/.adds/calibre-web-chapters/add_chapter.sh   <- launcher
 mnt/onboard/.adds/calibre-web-chapters/track_page.sh    <- page tracker
@@ -70,6 +71,12 @@ mnt/onboard/.adds/calibre-web-chapters/sqlite3-armv7    <- bundled SQLite CLI
 ```
 
 A `KoboRoot.tgz` overwrites the files it contains. Runtime files such as `debug.txt`, `last-error.log`, `tracker.log`, and `page-state.txt` are **not** included, so they survive redeploys. The NickelMenu filename is unique, so other NickelMenu config files are not overwritten.
+
+Kobo's `rcS` calls `/etc/init.d/on-animator.sh` on every boot, so the package
+replaces that script with a wrapper that starts the tracker and then shows the
+stock boot animation. The wrapper also starts the common KFMon and fmon hooks
+when their files are present. If you have another custom `on-animator.sh`
+patch, reapply it after installing this package.
 
 ## Visible menu
 
@@ -112,7 +119,7 @@ chmod +x /mnt/onboard/.adds/calibre-web-chapters/add_chapter.sh \
          /mnt/onboard/.adds/calibre-web-chapters/sqlite3-armv7
 ```
 
-Then safely eject and reboot so NickelMenu and the init script pick up any config/init changes. To pick up only a new `track_page.sh`, uncomment **Reload page tracker** once, or use the package install.
+Then safely eject and reboot so NickelMenu picks up config changes. Manual copies do not install the `on-animator.sh` boot hook, so use the full package for persistent startup after a reboot. To pick up only a new `track_page.sh`, uncomment **Reload page tracker** once, or run `/etc/init.d/calibre-web-chapters restart` over SSH.
 
 ## Use
 
@@ -176,7 +183,15 @@ The launcher and tracker logic can be exercised on a development machine with st
 | `KOBO_DIALOG_TIMEOUT` | `600000` ms wait for the native dialog response |
 | `KOBO_RESULT_ATTEMPTS` | `150` polls for a successful browser form save |
 | `KOBO_RESULT_INTERVAL` | `2` seconds between result polls |
-| `KOBO_TRACKER_SLEEP` | `2` seconds between signal subscriptions |
+| `KOBO_WGET_POST_SUPPORTED` | auto-detected from `wget --help` |
+| `KOBO_TRACKER_SLEEP` | `2` second idle backoff after a subscription with no events |
+| `KOBO_TRACKER_INIT_PIDFILE` | `/var/run/calibre-web-chapters.pid` |
+| `KOBO_ON_ANIMATOR_INIT` | `/etc/init.d/calibre-web-chapters` (boot hook test override) |
+| `KOBO_ON_ANIMATOR_PICKEL` | `/usr/local/Kobo/pickel` (boot hook test override) |
+| `KOBO_ON_ANIMATOR_CONFIG` | `/bin/kobo_config.sh` (boot hook test override) |
+| `KOBO_ON_ANIMATOR_FMON` | `/mnt/onboard/.adds/fmon/fmon.sh` (boot hook test override) |
+| `KOBO_ON_ANIMATOR_IMAGES` | `/etc/images` (boot hook test override) |
+| `KOBO_ON_ANIMATOR_USEC` | `250000` microseconds between animation frames |
 | `KOBO_PACKAGE_OUTPUT` | `device/kobo/KoboRoot.tgz` |
 
 These overrides are test-only; NickelMenu invokes the scripts without them, so the standard Kobo paths are used on the device. See `tests/unit/test_kobo_device_launcher.py` for config parsing, database reader selection, tracker state, URL building, package layout and error-path coverage.

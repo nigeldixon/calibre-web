@@ -24,6 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = REPO_ROOT / "device" / "kobo" / "add_chapter.sh"
 TRACKER = REPO_ROOT / "device" / "kobo" / "track_page.sh"
 INIT_SCRIPT = REPO_ROOT / "device" / "kobo" / "init.d-calibre-web-chapters"
+ON_ANIMATOR = REPO_ROOT / "device" / "kobo" / "on-animator.sh"
 BUILD_PACKAGE = REPO_ROOT / "device" / "kobo" / "build-kobo-root.sh"
 NICKELMENU_CONFIG = REPO_ROOT / "device" / "kobo" / "nickelmenu-config"
 BUNDLED_SQLITE = REPO_ROOT / "device" / "kobo" / "sqlite3-armv7"
@@ -118,11 +119,16 @@ def device(tmp_path):
         bin_dir / "wget",
         "\n".join(
             [
+                'if [ "$1" = "--help" ]; then',
+                '    [ "${WGET_POST_UNSUPPORTED:-0}" = "1" ] || printf -- "--post-data=STRING\\n"',
+                '    exit 0',
+                'fi',
                 'for last do :; done',
                 'printf "%s\\n" "$last" >> "$KOBO_WGET_LOG"',
                 'case "$*" in',
                 '    *--post-data*)',
                 '        printf "%s\\n" "$last" >> "$KOBO_WPOST_LOG"',
+                '        [ "${WGET_POST_TRANSPORT_FAIL:-0}" = "1" ] && exit 1',
                 '        [ "${WGET_POST_UNSUPPORTED:-0}" = "1" ] && exit 1',
                 '        if [ -n "${KOBO_API_RESPONSE:-}" ]; then printf "%s\\n" "$KOBO_API_RESPONSE"; else printf "saved=1\\nname=Native mark\\nlocation=chapter1.xhtml\\n"; fi',
                 '        [ "${WGET_POST_FAIL_WITH_BODY:-0}" = "1" ] && exit 1',
@@ -163,6 +169,7 @@ def device(tmp_path):
             "KOBO_DIALOG_RESPONSE": "dlgConfirmTextInput Native mark",
             "WGET_EXIT_CODE": "0",
             "WGET_POST_FAIL_WITH_BODY": "0",
+            "WGET_POST_TRANSPORT_FAIL": "0",
             "KOBO_RESULT_ATTEMPTS": "0",
             "KOBO_RESULT_INTERVAL": "0",
             "KOBO_SQLITE_LOG": str(sqlite_log),
@@ -172,6 +179,7 @@ def device(tmp_path):
             "KOBO_SQLITE_CHAPTER_ROWS": "",
             "KOBO_TRACKER_EVENT_COUNTER": str(tmp_path / "tracker-event-counter"),
             "KOBO_TRACKER_SLEEP": "0",
+            "KOBO_TRACKER_INIT_PIDFILE": str(tmp_path / "init-tracker.pid"),
             "FAKE_UUID": DEFAULT_UUID,
             "FAKE_TITLE": "Dracula",
             "FAKE_LOCATION": "chapter1.xhtml#kobo.1.1",
@@ -365,12 +373,28 @@ def test_native_api_error_body_survives_nonzero_wget_exit(device):
                    for call in sqlite_calls(device) for line in call)
 
 
+def test_native_api_does_not_retry_failed_post_as_get(device):
+    device.env["WGET_POST_TRANSPORT_FAIL"] = "1"
+
+    result = run_launcher(device)
+
+    assert result.returncode == 1
+    assert "Could not contact calibre-web" in error_log(device)
+    assert "not retrying to avoid duplicate chapters" in (
+        device.addon / "last-error.log").read_text(encoding="utf-8")
+    assert not any(f"/chapters/{DEFAULT_UUID}/api?" in url
+                   for url in wget_urls(device))
+    assert not any("INSERT INTO content" in line
+                   for call in sqlite_calls(device) for line in call)
+
+
 def test_native_api_retries_as_get_without_post_support(device):
     device.env["WGET_POST_UNSUPPORTED"] = "1"
 
     result = run_launcher(device)
 
     assert result.returncode == 0, result.stderr
+    assert not wget_post_urls(device)
     assert any(f"/chapters/{DEFAULT_UUID}/api?" in url
                for url in wget_urls(device))
 
@@ -809,6 +833,78 @@ def test_tracker_captures_current_book_when_reader_opens(device):
     assert any("ContentType=6" in call[1] for call in sqlite_calls(device))
 
 
+def test_tracker_resubscribes_immediately_after_events(device):
+    write_stub(
+        device.bin_dir / "qndb",
+        "\n".join(
+            [
+                'printf "%s\\n" "-- call --" >> "$KOBO_QNDB_LOG"',
+                'for arg in "$@"; do',
+                '    printf "%s\\n" "$arg" >> "$KOBO_QNDB_LOG"',
+                "done",
+                'if [ "$1" = "-m" ]; then',
+                '    printf "ReadingView\\n"',
+                "    exit 0",
+                "fi",
+                'counter=${KOBO_TRACKER_EVENT_COUNTER}',
+                'n=$(cat "$counter" 2>/dev/null || printf 0)',
+                'n=$((n + 1))',
+                'printf "%s" "$n" > "$counter"',
+                "printf 'rvPageChanged %s\\n' \"$((10 + n))\"",
+            ]
+        )
+        + "\n",
+    )
+    # A long sleep makes the pre-fix loop miss the second subscription.
+    device.env["KOBO_TRACKER_SLEEP"] = "30"
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_tracker(device, timeout=1)
+
+    subscriptions = [
+        call for call in qndb_calls(device) if call[:1] == ["-s"]]
+    assert len(subscriptions) >= 2
+
+
+def test_tracker_reload_keeps_init_pidfile_in_sync(device):
+    init_pidfile = Path(device.env["KOBO_TRACKER_INIT_PIDFILE"])
+    init_pidfile.write_text("999999\n", encoding="utf-8")
+    (device.addon / "track_page.pid").write_text("999998\n", encoding="utf-8")
+    device.env["KOBO_TRACKER_SLEEP"] = "30"
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_tracker(device, "--restart", timeout=1)
+
+    tracker_pid = (device.addon / "track_page.pid").read_text(
+        encoding="utf-8").strip()
+    assert tracker_pid.isdigit()
+    assert tracker_pid not in {"999998", "999999"}
+    assert init_pidfile.read_text(encoding="utf-8").strip() == tracker_pid
+
+
+def test_tracker_reload_stops_tracker_named_by_init_pidfile(device):
+    old_tracker = subprocess.Popen(["sleep", "30"])
+    init_pidfile = Path(device.env["KOBO_TRACKER_INIT_PIDFILE"])
+    init_pidfile.write_text(f"{old_tracker.pid}\n", encoding="utf-8")
+    (device.addon / "track_page.pid").write_text("999998\n", encoding="utf-8")
+    device.env["KOBO_TRACKER_SLEEP"] = "30"
+
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            run_tracker(device, "--restart", timeout=2)
+        assert old_tracker.poll() is not None
+
+        tracker_pid = (device.addon / "track_page.pid").read_text(
+            encoding="utf-8").strip()
+        assert tracker_pid.isdigit()
+        assert int(tracker_pid) != old_tracker.pid
+        assert init_pidfile.read_text(encoding="utf-8").strip() == tracker_pid
+    finally:
+        if old_tracker.poll() is None:
+            old_tracker.kill()
+            old_tracker.wait()
+
+
 def test_launcher_stops_when_server_does_not_serve_book(device):
     device.env["KOBO_WGET_RESPONSE"] = '{"served":false,"error":"missing"}'
 
@@ -1230,7 +1326,7 @@ def test_launcher_writes_local_row_with_python_sqlite_fallback(device):
 
 @pytest.mark.parametrize(
     "script",
-    [LAUNCHER, TRACKER, INIT_SCRIPT, BUILD_PACKAGE],
+    [LAUNCHER, TRACKER, INIT_SCRIPT, ON_ANIMATOR, BUILD_PACKAGE],
 )
 def test_device_shell_scripts_have_valid_syntax(script):
     result = subprocess.run(
@@ -1269,6 +1365,7 @@ def test_build_package_contains_runtime_files_and_init_script(tmp_path):
         "./mnt/onboard/.adds/nm": 0o755,
         addon: 0o755,
         "./etc/init.d/calibre-web-chapters": 0o755,
+        "./etc/init.d/on-animator.sh": 0o755,
         f"{addon}/add_chapter.sh": 0o755,
         f"{addon}/track_page.sh": 0o755,
         f"{addon}/sqlite3-armv7": 0o755,
@@ -1278,3 +1375,49 @@ def test_build_package_contains_runtime_files_and_init_script(tmp_path):
     for name, mode in expected_modes.items():
         assert members[name].mode & 0o777 == mode
     assert not any("page-state" in name or "debug.txt" in name for name in members)
+
+
+def test_on_animator_hook_starts_tracker_and_shows_stock_animation(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    write_stub(bin_dir / "kobo_config", 'printf "test\\n"')
+    write_stub(bin_dir / "pickel", 'printf "%s\\n" "$*" >> "$KOBO_PICKEL_LOG"')
+    write_stub(bin_dir / "init-script", 'printf "start\\n" >> "$KOBO_INIT_LOG"')
+
+    images = tmp_path / "images"
+    images.mkdir()
+    (images / "test-on-0.raw.gz").write_bytes(b"first")
+    (images / "test-on-1.raw.gz").write_bytes(b"second")
+    init_log = tmp_path / "init.log"
+    pickel_log = tmp_path / "pickel.log"
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "KOBO_ON_ANIMATOR_INIT": str(bin_dir / "init-script"),
+            "KOBO_ON_ANIMATOR_CONFIG": str(bin_dir / "kobo_config"),
+            "KOBO_ON_ANIMATOR_PICKEL": str(bin_dir / "pickel"),
+            "KOBO_ON_ANIMATOR_IMAGES": str(images),
+            "KOBO_ON_ANIMATOR_KFMON": str(tmp_path / "missing-kfmon"),
+            "KOBO_ON_ANIMATOR_FMON": str(tmp_path / "missing-fmon"),
+            "KOBO_ON_ANIMATOR_USEC": "0",
+            "KOBO_ON_ANIMATOR_IDLE_SLEEP": "0",
+            "KOBO_INIT_LOG": str(init_log),
+            "KOBO_PICKEL_LOG": str(pickel_log),
+        }
+    )
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        subprocess.run(
+            ["sh", str(ON_ANIMATOR)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=1,
+            check=False,
+        )
+
+    assert init_log.read_text(encoding="utf-8") == "start\n"
+    frames = pickel_log.read_text(encoding="utf-8").splitlines()
+    assert frames and set(frames) == {"showpic 1"}

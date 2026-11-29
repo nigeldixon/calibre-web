@@ -67,6 +67,15 @@ from .kobo_auth import requires_kobo_auth, get_auth_token
 
 KOBO_FORMATS = {"KEPUB": ["KEPUB"], "EPUB": ["EPUB3", "EPUB"]}
 KOBO_STOREAPI_URL = "https://storeapi.kobo.com"
+
+
+def pending_redownload_device_key():
+    """Identity for the pending Preview-to-Full exchange on one Kobo device."""
+    device_id = request.headers.get("X-Kobo-DeviceId", "") or ""
+    auth_token = get_auth_token() or ""
+    return "{}:{}".format(auth_token, device_id)
+
+
 KOBO_IMAGEHOST_URL = "https://cdn.kobo.com/book-images"
 
 SYNC_ITEM_LIMIT = 100
@@ -222,7 +231,8 @@ def HandleSyncRequest():
     # We reload the book database so that the user gets a fresh view of the library
     # in case of external changes (e.g: adding a book through Calibre).
     calibre_db.reconnect_db(config, ub.app_DB_path)
-    pending_ids = kobo_sync_status.pending_redownload_ids()
+    pending_device = pending_redownload_device_key()
+    pending_ids = kobo_sync_status.pending_redownload_ids(pending_device)
     synced_ids = kobo_sync_status.synced_book_ids(
         current_user.id, ub.session, getattr(ub, "KoboSyncedBooks", None))
 
@@ -347,7 +357,8 @@ def HandleSyncRequest():
                 # Second half of the Preview-to-Full exchange. Accessibility
                 # changed on the device, so Nickel downloads the new file.
                 sync_results.append({"NewEntitlement": entitlement})
-                kobo_sync_status.consume_pending_redownload(book.Books.id)
+                kobo_sync_status.consume_pending_redownload(
+                    book.Books.id, pending_device)
                 log.debug("Kobo: completing pending re-download for book id %s", book.Books.id)
             elif is_new:
                 sync_results.append({"NewEntitlement": entitlement})
@@ -355,7 +366,8 @@ def HandleSyncRequest():
                 # ChangedEntitlement drops the old download; the Full message
                 # must wait for the next sync request to trigger re-download.
                 sync_results.append(_preview_update_entitlement(entitlement))
-                kobo_sync_status.mark_pending_redownload(book.Books.id)
+                kobo_sync_status.mark_pending_redownload(
+                    book.Books.id, pending_device)
                 cont_sync = True
                 log.debug("Kobo: queued Preview re-download for book id %s", book.Books.id)
             else:

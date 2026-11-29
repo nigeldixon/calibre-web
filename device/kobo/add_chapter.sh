@@ -163,8 +163,8 @@ http_get() {
     fi
 }
 
-# Small HTTP POST helper for the native flow. BusyBox wget builds vary, so a
-# failed --post-data attempt is retried as a query string by the caller.
+# Small HTTP POST helper for the native flow. BusyBox wget builds vary, so the
+# caller checks support before sending and never retries a failed POST as GET.
 http_post() {
     url=$1
     data=$2
@@ -350,12 +350,40 @@ ask_chapter_name() {
     return 0
 }
 
-# Post the chapter to the API. Some minimal wget builds lack --post-data, so
-# fall back to the GET form of the same endpoint.
+wget_supports_post_data() {
+    if [ -n "${KOBO_WGET_POST_SUPPORTED:-}" ]; then
+        case "$KOBO_WGET_POST_SUPPORTED" in
+            1|true|yes) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    for candidate in wget /usr/bin/wget /bin/wget busybox; do
+        if command_exists "$candidate"; then
+            if "$candidate" --help 2>&1 | grep -q -- '--post-data'; then
+                return 0
+            fi
+            return 1
+        fi
+    done
+    return 1
+}
+
+# Post the chapter to the API. Only wget builds that demonstrably lack
+# --post-data use the GET form. A failed POST is never retried as GET because
+# the server may already have appended the TOC entry before the response was
+# lost, and duplicate appends are intentional.
 save_chapter_api() {
     api_url=$1
     api_data=$2
     status=0
+
+    if ! wget_supports_post_data; then
+        log "wget lacks --post-data; using GET API fallback"
+        response=$(http_get "$api_url?$api_data") || return 1
+        API_RESPONSE=$response
+        return 0
+    fi
+
     response=$(http_post "$api_url" "$api_data") || status=$?
 
     # A non-zero wget exit can mean an application-level API failure. If wget
@@ -367,8 +395,8 @@ save_chapter_api() {
     fi
 
     if [ "$status" -ne 0 ]; then
-        log "wget POST failed with status $status; retrying API as GET"
-        response=$(http_get "$api_url?$api_data") || return 1
+        log "wget POST failed with status $status; not retrying to avoid duplicate chapters"
+        return 1
     fi
     API_RESPONSE=$response
     return 0

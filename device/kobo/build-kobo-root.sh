@@ -23,6 +23,10 @@ install -m 0644 "$device/nickelmenu-config" \
     "$stage/mnt/onboard/.adds/nm/calibre-web-chapters"
 install -m 0755 "$device/init.d-calibre-web-chapters" \
     "$stage/etc/init.d/calibre-web-chapters"
+# Kobo's rcS calls on-animator.sh on every boot. The wrapper starts the
+# tracker and then shows the stock boot animation until Nickel takes over.
+install -m 0755 "$device/on-animator.sh" \
+    "$stage/etc/init.d/on-animator.sh"
 
 # Kobo extracts KoboRoot.tgz into /. Never archive the staging directory with
 # mktemp's 0700 mode: that would chmod / to 0700 and can break system services.

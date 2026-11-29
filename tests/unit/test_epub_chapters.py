@@ -239,6 +239,72 @@ def test_rewrite_appends_duplicate_entries(tmp_path):
     assert labels == ["Chapter 1", "Same mark", "Same mark"]
 
 
+def test_rewrite_skips_malformed_nav_and_updates_valid_ncx(tmp_path):
+    epub_path = tmp_path / "book.epub"
+    _write_epub(epub_path, nav="<html><body><nav>")
+    target = epub_chapters.normalize_location("chapter1.xhtml", "OEBPS")
+
+    rewritten = epub_chapters.rewrite_epub_toc(
+        str(epub_path), "After malformed nav", target)
+
+    assert rewritten == ["OEBPS/toc.ncx"]
+    assert _read(epub_path, "OEBPS/nav.xhtml") == "<html><body><nav>"
+    ncx = etree.fromstring(
+        _read(epub_path, "OEBPS/toc.ncx").encode("utf-8"),
+        parser=epub_chapters._safe_parser)
+    labels = ncx.xpath(
+        '//ncx:navPoint/ncx:navLabel/ncx:text/text()',
+        namespaces=epub_chapters.NCX_NSMAP)
+    assert labels == ["Chapter 1", "After malformed nav"]
+
+
+def test_rewrite_skips_malformed_ncx_and_updates_valid_nav(tmp_path):
+    epub_path = tmp_path / "book.epub"
+    _write_epub(epub_path, ncx="<ncx><navMap>")
+    target = epub_chapters.normalize_location("chapter1.xhtml", "OEBPS")
+
+    rewritten = epub_chapters.rewrite_epub_toc(
+        str(epub_path), "After malformed NCX", target)
+
+    assert rewritten == ["OEBPS/nav.xhtml"]
+    assert _read(epub_path, "OEBPS/toc.ncx") == "<ncx><navMap>"
+    nav = etree.fromstring(
+        _read(epub_path, "OEBPS/nav.xhtml").encode("utf-8"),
+        parser=epub_chapters._safe_parser)
+    links = nav.xpath(
+        '//x:nav[@epub:type="toc"]//x:a', namespaces=epub_chapters.XHTML_NSMAP)
+    assert [link.text for link in links] == ["Chapter 1", "After malformed NCX"]
+
+
+def test_rewrite_resolves_percent_encoded_reserved_characters(tmp_path):
+    epub_path = tmp_path / "book.epub"
+    encoded = "chapter%20%231%20%26%20%25.xhtml"
+    decoded = "chapter #1 & %.xhtml"
+    opf = OPF.replace('href="chapter1.xhtml"', f'href="{encoded}"')
+    with zipfile.ZipFile(epub_path, "w") as epub:
+        info = zipfile.ZipInfo("mimetype")
+        info.compress_type = zipfile.ZIP_STORED
+        epub.writestr(info, b"application/epub+zip")
+        epub.writestr("META-INF/container.xml", CONTAINER)
+        epub.writestr("OEBPS/content.opf", opf)
+        epub.writestr("OEBPS/nav.xhtml", NAV)
+        epub.writestr("OEBPS/toc.ncx", NCX)
+        epub.writestr(f"OEBPS/{decoded}", CHAPTER)
+
+    target = epub_chapters.normalize_location(f"OEBPS/{encoded}", "OEBPS")
+    assert target.href == decoded
+
+    rewritten = epub_chapters.rewrite_epub_toc(str(epub_path), "Reserved", target)
+
+    assert rewritten == ["OEBPS/nav.xhtml", "OEBPS/toc.ncx"]
+    nav = etree.fromstring(
+        _read(epub_path, "OEBPS/nav.xhtml").encode("utf-8"),
+        parser=epub_chapters._safe_parser)
+    links = nav.xpath(
+        '//x:nav[@epub:type="toc"]//x:a', namespaces=epub_chapters.XHTML_NSMAP)
+    assert links[1].get("href") == encoded
+
+
 def test_normalize_location_rejects_dot_only_path():
     with pytest.raises(epub_chapters.ChapterLocationError,
                        match="does not name a chapter"):

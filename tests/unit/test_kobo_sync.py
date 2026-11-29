@@ -3,9 +3,11 @@ import os
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.orm import scoped_session, sessionmaker
 from sqlalchemy.sql.expression import column
 
-from cps import kobo
+from cps import kobo, kobo_sync_status, ub
 from cps.services import SyncToken as SyncTokenService
 
 
@@ -64,6 +66,46 @@ class RecordingQuery:
 
     def __iter__(self):
         return iter(self.rows)
+
+
+def test_pending_redownload_state_is_scoped_to_device(monkeypatch):
+    engine = create_engine("sqlite://")
+    ub.Base.metadata.create_all(
+        engine, tables=[ub.KoboPendingRedownload.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    monkeypatch.setattr(ub, "session", session)
+    monkeypatch.setattr(
+        kobo_sync_status, "current_user", SimpleNamespace(id=7))
+
+    kobo_sync_status.mark_pending_redownload(42, "token-a:device-1")
+
+    assert kobo_sync_status.pending_redownload_ids("token-a:device-1") == {42}
+    assert kobo_sync_status.pending_redownload_ids("token-b:device-2") == set()
+
+    kobo_sync_status.consume_pending_redownload(42, "token-b:device-2")
+    assert kobo_sync_status.pending_redownload_ids("token-a:device-1") == {42}
+
+    kobo_sync_status.consume_pending_redownload(42, "token-a:device-1")
+    assert kobo_sync_status.pending_redownload_ids("token-a:device-1") == set()
+    session.remove()
+
+
+def test_pending_redownload_migration_adds_device_id(tmp_path):
+    database = tmp_path / "app.db"
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE kobo_pending_redownload ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "user_id INTEGER, book_id INTEGER)"))
+    session = scoped_session(sessionmaker(bind=engine))
+
+    ub.migrate_kobo_pending_redownload_table(engine, session)
+
+    columns = {column["name"] for column in
+               inspect(engine).get_columns("kobo_pending_redownload")}
+    assert "device_id" in columns
+    session.remove()
 
 
 def test_get_book_format_binary_version_uses_file_mtime_and_size(monkeypatch, tmp_path):
@@ -527,20 +569,23 @@ def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch,
         lambda book_id: removed.append(book_id),
     )
     pending = set()
+    device_keys = []
     monkeypatch.setattr(
         kobo.kobo_sync_status,
         "pending_redownload_ids",
-        lambda: set(pending),
+        lambda device_key=None: (device_keys.append(device_key), set(pending))[1],
     )
     monkeypatch.setattr(
         kobo.kobo_sync_status,
         "mark_pending_redownload",
-        lambda book_id: pending.add(book_id),
+        lambda book_id, device_key=None: (
+            device_keys.append(device_key), pending.add(book_id))[1],
     )
     monkeypatch.setattr(
         kobo.kobo_sync_status,
         "consume_pending_redownload",
-        lambda book_id: pending.discard(book_id),
+        lambda book_id, device_key=None: (
+            device_keys.append(device_key), pending.discard(book_id))[1],
     )
 
     sync_results = []
@@ -626,6 +671,7 @@ def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch,
     assert "NewEntitlement" not in sync_results[0]
     assert cont_flags == [True]
     assert pending == {42}
+    assert set(device_keys) == {":"}
 
     preview = sync_results[0]["ChangedEntitlement"]
     assert preview["BookEntitlement"]["Accessibility"] == "Preview"

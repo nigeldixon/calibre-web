@@ -29,7 +29,7 @@ import stat
 import tempfile
 import zipfile
 from collections import namedtuple
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from lxml import etree
 
@@ -65,11 +65,34 @@ class ChapterTocError(RuntimeError):
     """The book does not contain a usable table of contents."""
 
 
+def _quote_path(path):
+    """Re-encode a decoded archive path for use in an EPUB href."""
+    # Encode every reserved character including ``&``, ``#`` and ``%``. A
+    # manifest href may have used a different but equivalent spelling; that is
+    # harmless as long as the emitted href resolves to the same ZIP member.
+    return quote(path, safe="/")
+
+
+def _quote_fragment(fragment):
+    return quote(fragment, safe='')
+
+
+def _clean_fragment(raw_fragment):
+    if not raw_fragment:
+        return ''
+    fragment = raw_fragment.strip()
+    if fragment.lower().startswith('kobo.') or fragment.lower().startswith('point('):
+        return ''
+    return ''.join(char for char in fragment if char not in '<>"\'')
+
+
 def _clean_path(raw_path, opf_dir=None):
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise ChapterLocationError("No location supplied")
 
-    path = unquote(raw_path.strip()).replace('\\', '/')
+    # Callers unquote URI components before reaching here. Unquoting again
+    # would turn an encoded percent sign into part of the next escape.
+    path = raw_path.strip().replace('\\', '/')
     if not path or path.startswith('/') or _SCHEME_RE.match(path):
         raise ChapterLocationError("Location must be a relative EPUB path")
 
@@ -100,30 +123,24 @@ def normalize_location(raw_location, opf_dir=None):
     """
     raw = raw_location if isinstance(raw_location, str) else ''
     path_part, _, fragment = raw.strip().partition('#')
-    href = _clean_path(path_part, opf_dir)
-
-    fragment = unquote(fragment.strip())
-    if fragment.lower().startswith('kobo.') or fragment.lower().startswith('point('):
-        fragment = ''
-    elif fragment:
-        fragment = ''.join(char for char in fragment if char not in '<>"\'')
-
-    return ChapterTarget(href, fragment)
+    href = _clean_path(unquote(path_part), opf_dir)
+    return ChapterTarget(href, _clean_fragment(unquote(fragment)))
 
 
 def target_to_string(target):
+    href = _quote_path(target.href)
     if target.fragment:
-        return '{}#{}'.format(target.href, target.fragment)
-    return target.href
+        return '{}#{}'.format(href, _quote_fragment(target.fragment))
+    return href
 
 
 def _member_path(href, opf_dir):
-    split = urlsplit(unquote(href or ''))
-    return _clean_relative_member(split.path, opf_dir)
+    split = urlsplit(href or '')
+    return _clean_relative_member(unquote(split.path), opf_dir)
 
 
 def _clean_relative_member(raw_path, opf_dir):
-    path = unquote(raw_path.strip()).replace('\\', '/')
+    path = raw_path.strip().replace('\\', '/')
     if not path or path.startswith('/') or _SCHEME_RE.match(path):
         raise ChapterLocationError("Invalid manifest href")
 
@@ -181,7 +198,7 @@ def _find_opf_path(epub_zip):
         namespaces={'n': CONTAINER_NAMESPACE})
     if not roots:
         raise ChapterTocError("EPUB container has no rootfile")
-    opf_path = _clean_relative_member(roots[0], None)
+    opf_path = _clean_relative_member(unquote(roots[0]), None)
     if opf_path not in epub_zip.namelist():
         raise ChapterTocError("EPUB rootfile is missing")
     return opf_path
@@ -278,9 +295,10 @@ def _namespace(element):
 
 def _relative_target(toc_member, target_path, fragment):
     toc_dir = posixpath.dirname(toc_member)
-    href = posixpath.relpath(target_path, start=toc_dir or '.')
+    path = posixpath.relpath(target_path, start=toc_dir or '.')
+    href = _quote_path(path)
     if fragment:
-        href = '{}#{}'.format(href, fragment)
+        href = '{}#{}'.format(href, _quote_fragment(fragment))
     return href
 
 
@@ -420,8 +438,22 @@ def _rewrite_zip(epub_path, replacements):
         raise
 
 
+_TOC_PARSE_ERRORS = (KeyError, etree.XMLSyntaxError, ValueError)
+
+
+def _rewrite_toc_member(epub_path, member, add_entry, target_href, name):
+    """Return rewritten TOC data, or ``None`` for an unusable representation."""
+    try:
+        data = _read_member(epub_path, member)
+        return add_entry(data, target_href, name)
+    except _TOC_PARSE_ERRORS:
+        # Some books ship both EPUB2 and EPUB3 TOCs. A broken nav must not
+        # prevent the valid NCX (or vice versa) from being rewritten.
+        return None
+
+
 def rewrite_epub_toc(epub_path, name, target, structure=None):
-    """Append ``name`` to every TOC representation found in ``epub_path``.
+    """Append ``name`` to every usable TOC representation in ``epub_path``.
 
     ``structure`` can be supplied by a caller that has already inspected the
     file, so validation and rewriting use the same manifest view. Returns the
@@ -432,8 +464,8 @@ def rewrite_epub_toc(epub_path, name, target, structure=None):
     target_path = archive_target_path(structure.opf_dir, target)
 
     if structure.nav_path:
-        nav_data = add_nav_entry(
-            _read_member(epub_path, structure.nav_path),
+        nav_data = _rewrite_toc_member(
+            epub_path, structure.nav_path, add_nav_entry,
             _relative_target(structure.nav_path, target_path, target.fragment),
             name,
         )
@@ -441,8 +473,8 @@ def rewrite_epub_toc(epub_path, name, target, structure=None):
             replacements[structure.nav_path] = nav_data
 
     if structure.ncx_path:
-        ncx_data = add_ncx_entry(
-            _read_member(epub_path, structure.ncx_path),
+        ncx_data = _rewrite_toc_member(
+            epub_path, structure.ncx_path, add_ncx_entry,
             _relative_target(structure.ncx_path, target_path, target.fragment),
             name,
         )
@@ -463,17 +495,15 @@ def _read_member(epub_path, member):
 
 def _toc_target(href, toc_member, opf_dir):
     """Convert an href inside a TOC document to an OPF-relative target."""
-    split = urlsplit(unquote(href or ''))
-    path = _clean_relative_member(split.path, None)
+    split = urlsplit(href or '')
+    path = _clean_relative_member(unquote(split.path), None)
     toc_dir = posixpath.dirname(toc_member)
     archive_path = posixpath.normpath(
         posixpath.join(toc_dir, path) if toc_dir else path)
     if opf_dir:
         archive_path = posixpath.relpath(archive_path, start=opf_dir)
-    raw = archive_path
-    if split.fragment:
-        raw = '{}#{}'.format(raw, split.fragment)
-    return normalize_location(raw, None)
+    return ChapterTarget(
+        archive_path, _clean_fragment(unquote(split.fragment)))
 
 
 def read_toc_entries(epub_path, structure=None):

@@ -14,7 +14,7 @@ BUNDLED_SQLITE="$ADDON_DIR/sqlite3-armv7"
 SYSTEM_SQLITE_PATHS=${KOBO_SQLITE_SYSTEM_PATHS-/usr/bin/sqlite3 /usr/local/bin/sqlite3}
 STATE="$ADDON_DIR/page-state.txt"
 PIDFILE="$ADDON_DIR/track_page.pid"
-INIT_PIDFILE=/var/run/calibre-web-chapters.pid
+INIT_PIDFILE=${KOBO_TRACKER_INIT_PIDFILE:-/var/run/calibre-web-chapters.pid}
 LOG="$ADDON_DIR/tracker.log"
 SLEEP_SECONDS="${KOBO_TRACKER_SLEEP:-2}"
 SQLITE_BIN=
@@ -175,31 +175,58 @@ handle_page() {
     write_state || log "could not write $STATE"
 }
 
+pid_from_file() {
+    [ -f "$1" ] || return 1
+    sed -n '1p' "$1" 2>/dev/null
+}
+
+remove_pidfiles() {
+    rm -f "$PIDFILE" "$INIT_PIDFILE" 2>/dev/null || true
+}
+
+stop_existing_tracker() {
+    for pid_file in "$PIDFILE" "$INIT_PIDFILE"; do
+        old_pid=$(pid_from_file "$pid_file") || continue
+        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+            kill "$old_pid" 2>/dev/null || true
+            sleep 1
+        fi
+    done
+    remove_pidfiles
+}
+
+tracker_is_running() {
+    for pid_file in "$PIDFILE" "$INIT_PIDFILE"; do
+        old_pid=$(pid_from_file "$pid_file") || continue
+        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+write_pidfiles() {
+    printf '%s\n' "$$" > "$PIDFILE" 2>/dev/null || true
+    # Keep the init script's PID file in sync when the menu reload entry is
+    # used instead of /etc/init.d/calibre-web-chapters restart.
+    printf '%s\n' "$$" > "$INIT_PIDFILE" 2>/dev/null || true
+}
+
 MODE=${1:-}
 
 # The menu reload entry makes script iterations quick: copy the new file over
 # USB, then tap Reload page tracker instead of rebooting.
 if [ "$MODE" = "--restart" ]; then
-    if [ -f "$PIDFILE" ]; then
-        old_pid=$(sed -n '1p' "$PIDFILE" 2>/dev/null)
-        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
-            kill "$old_pid" 2>/dev/null || true
-            sleep 1
-        fi
-    fi
-    rm -f "$PIDFILE" "$INIT_PIDFILE" 2>/dev/null || true
+    stop_existing_tracker
 fi
 
 # A second copy (for example from the manual menu entry) must not create two
 # qndb subscriptions with the same state file.
-if [ -f "$PIDFILE" ]; then
-    old_pid=$(sed -n '1p' "$PIDFILE" 2>/dev/null)
-    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
-        exit 0
-    fi
+if tracker_is_running; then
+    exit 0
 fi
-printf '%s\n' "$$" > "$PIDFILE" 2>/dev/null || true
-trap 'rm -f "$PIDFILE" 2>/dev/null || true' EXIT INT TERM
+write_pidfiles
+trap 'remove_pidfiles' EXIT INT TERM
 
 view=$(state_value view)
 page=$(state_value page)
@@ -228,13 +255,16 @@ while :; do
     # Do not pipe into the read loop: POSIX shells run pipeline elements in
     # subshells, which would discard the reset counter after each event.
     events="$ADDON_DIR/tracker-events.tmp"
+    had_event=0
     if "$QNDB" -s rvPageChanged -s ndbViewChanged > "$events" 2>>"$LOG"; then
         while IFS= read -r event; do
             case "$event" in
                 'rvPageChanged '*)
+                    had_event=1
                     handle_page "${event#rvPageChanged }"
                     ;;
                 'ndbViewChanged '*)
+                    had_event=1
                     handle_view "${event#ndbViewChanged }"
                     ;;
             esac
@@ -242,5 +272,10 @@ while :; do
     fi
     rm -f "$events" 2>/dev/null || true
 
-    sleep "$SLEEP_SECONDS"
+    # qndb exits as soon as it sees a signal. Resubscribe immediately so a
+    # page turn or view change during the old fixed sleep is not lost. Sleep
+    # only when nothing was delivered, which also backoffs failed subscriptions.
+    if [ "$had_event" -eq 0 ]; then
+        sleep "$SLEEP_SECONDS"
+    fi
 done
