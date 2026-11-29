@@ -256,10 +256,9 @@ def test_launcher_parses_config_and_opens_modal_browser(device):
         f"?location={encode('OEBPS/chapter1.xhtml#kobo.1.1')}"
     )
     calls = qndb_calls(device)
+    assert len(calls) == 1
     assert calls[0][:3] == ["-m", "bwmOpenBrowser", "true"]
     assert_browser_url(device, expected_url)
-    assert calls[1][:3] == ["-m", "mwcToast", "4000"]
-    assert calls[1][3] == "Chapter form opened"
 
 
 def test_launcher_reads_current_book_from_kobo_database(device):
@@ -890,6 +889,29 @@ def test_launcher_preserves_nested_kepub_path_in_new_toc_row(device):
         "device-user",
     )
     assert stale == 0
+
+
+def test_launcher_rejects_unknown_chapter_location(device):
+    native_id = f"{DEFAULT_UUID}!OEBPS!Text/kcc-0001-kcc-x.xhtml-1"
+    device.db.write_text("stub database\n", encoding="utf-8")
+    device.env["KOBO_SQLITE_CHAPTER_ROWS"] = "\n".join([
+        native_id, "899", "application/x-kobo-epub+zip", DEFAULT_UUID,
+        "Dracula", "4", "1",
+        f"{DEFAULT_UUID}!OEBPS!Text/kcc-0001-kcc-x.xhtml", "", "device-user",
+    ])
+    device.env["KOBO_RESULT_ATTEMPTS"] = "2"
+    device.env["KOBO_RESULT_INTERVAL"] = "0"
+    device.env["KOBO_RESULT_RESPONSE"] = (
+        "saved=1\nname=Bogus\nlocation=Text/not-in-book.xhtml")
+
+    result = run_launcher(device)
+
+    assert result.returncode == 0, result.stderr
+    assert not any("INSERT INTO content" in line
+                   for call in sqlite_calls(device) for line in call)
+    toasts = [call[3] for call in qndb_calls(device)
+              if call[:3] == ["-m", "mwcToast", "4000"]]
+    assert toasts[-1] == "Saved, but reader chapter list could not be updated"
 
 
 def test_launcher_reuses_toc_row_and_strips_location_fragment(device):

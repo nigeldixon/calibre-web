@@ -423,6 +423,9 @@ END {
         }
     }
     if (template == "") exit 1
+    # Never invent a TOC row for a location absent from the book content rows.
+    # Nickel cannot open those rows.
+    if (base == "" && existing == "") exit 1
 
     prefix = prefix_for(existing)
     if (prefix == "") prefix = prefix_for(template)
@@ -490,6 +493,7 @@ END {
     if [ -z "$user" ]; then
         user=$(execute_sql "SELECT COALESCE(___UserID,'') FROM content WHERE ContentID = '$uuid_sql' AND ContentType = 6 LIMIT 1;" 2>>"$LOG") || return 1
     fi
+    log "chapter target=$chapter_location path=$target_path id=$new_id bookmark=$bookmark mime=$mime volume=$index_value depth=$depth template=$template_id user=$user"
     template_sql=$(sql_quote "$template_id")
     [ -n "$template_id" ] || return 1
     new_id_sql=$(sql_quote "$new_id")
@@ -653,7 +657,6 @@ esac
 [ -n "$QNDB" ] || fail "qndb not found; install NickelDBus."
 
 "$QNDB" -m bwmOpenBrowser true "$url" >/dev/null 2>&1 || fail "qndb bwmOpenBrowser failed (is NickelDBus running?)."
-toast "Chapter form opened"
 
 # Stay alive long enough for the form to be submitted. A successful save is
 # reported through a one-shot marker and added to the device database here,
