@@ -94,6 +94,11 @@
       font-size: 13px;
     }
   </style>
+  {% if ok and autoclose %}
+    <script>
+      window.setTimeout(function () { window.close(); }, 1200);
+    </script>
+  {% endif %}
 </head>
 <body>
   <div class="shell">
@@ -114,10 +119,19 @@
           <dt>Updated formats</dt>
           <dd>{{ formats|join(', ') }}</dd>
         </dl>
-        <p class="note">Close this window, then use Sync on the device to download the updated book.</p>
+        <p class="note">
+          {% if autoclose %}
+            This window will close automatically. If it stays open, tap Close.
+          {% else %}
+            Close this window, then use Sync on the device to download the updated book.
+          {% endif %}
+        </p>
       {% endif %}
 
       <div class="actions">
+        {% if autoclose %}
+          <a class="button" href="#" onclick="window.close(); return false;">Close</a>
+        {% endif %}
         <a class="button" href="{{ back_url }}">Back to form</a>
       </div>
     </div>

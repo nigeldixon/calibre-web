@@ -1001,6 +1001,7 @@ def HandleChapterForm(book_uuid):
         formats=[item["format"] for item in rewritten],
         rewritten=rewritten,
         duplicate_warning=duplicate_warning,
+        autoclose=bool(client),
     )
 
 
