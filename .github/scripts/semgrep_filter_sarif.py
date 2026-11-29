@@ -5,7 +5,7 @@ import sys
 from collections import Counter
 
 from diff_scope import collect_changed_files, collect_diff_ranges, result_intersects_changed_lines
-from sarif_validation import load_sarif, valid_run_shape
+from sarif_validation import is_suppressed, load_sarif, valid_run_shape
 
 raw_path = 'semgrep-results/semgrep.raw.sarif'
 out_path = 'semgrep-results/semgrep.sarif'
@@ -34,6 +34,7 @@ def base_scope(**overrides):
         'scan_ok': scan_exit_is_ok(),
         'scan_exit': scan_exit,
         'total_all': 0,
+        'suppressed': 0,
         'findings': {'total': 0, 'error': 0, 'warning': 0, 'note': 0},
         'warnings': 0,
         'warning_detail': {},
@@ -81,6 +82,21 @@ if (not isinstance(runs, list) or not runs
     ))
     write_empty_sarif()
     sys.exit(1)
+
+# Semgrep emits nosemgrep-suppressed findings in SARIF with a non-empty
+# `suppressions` list. Drop them before counting or scoping: GitHub Code
+# Scanning ignores that SARIF property, so leaving them in would make the
+# PR report show a finding that the source annotation intentionally ignores.
+suppressed = 0
+for run in sarif.get('runs', []) or []:
+    results = run.get('results', []) or []
+    kept = []
+    for result in results:
+        if is_suppressed(result):
+            suppressed += 1
+        else:
+            kept.append(result)
+    run['results'] = kept
 
 total_all = sum(len(run.get('results', []) or []) for run in sarif.get('runs', []) or [])
 
@@ -164,6 +180,7 @@ write_scope(base_scope(
     base=base,
     head=head,
     total_all=total_all,
+    suppressed=suppressed,
     findings=findings,
     scan_ok=(scan_exit_is_ok() and exec_errors == 0),
     exec_errors=exec_errors,

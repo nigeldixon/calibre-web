@@ -18,6 +18,7 @@
   "labels": {
     "issues": "**Whole-solution issues:** ",
     "changed": "**In changed files:** ",
+    "suppressed": "**Suppressed in source:** ",
     "errors": "**Analysis errors:** ",
     "warnings": "**Analysis warnings:** ",
     "analyze": "**Analyze job:** "

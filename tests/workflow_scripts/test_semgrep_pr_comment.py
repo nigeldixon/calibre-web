@@ -8,6 +8,12 @@ def finding(uri, level):
     }
 
 
+def suppressed_finding(uri, level):
+    entry = finding(uri, level)
+    entry["suppressions"] = [{"kind": "inSource"}]
+    return entry
+
+
 def notification(level, key, text, uri):
     return {
         "level": level,
@@ -111,6 +117,21 @@ def test_json_uri_and_counting_helpers(load_quality_script, tmp_path):
     assert script["count_findings"](sarif) == {
         "results": 4, "error": 1, "warning": 1, "note": 2,
     }
+    assert script["suppression_count"](sarif) == 0
+
+    suppressed = {
+        "runs": [{
+            "tool": {"driver": {"name": "semgrep"}},
+            "results": [
+                finding("a.py", "warning"),
+                suppressed_finding("b.py", "error"),
+            ],
+        }]
+    }
+    assert script["count_findings"](suppressed) == {
+        "results": 1, "error": 0, "warning": 1, "note": 0,
+    }
+    assert script["suppression_count"](suppressed) == 1
 
 
 def test_trusted_path_rejects_invalid_raw_sarif(tmp_path, run_quality_script):
@@ -194,6 +215,69 @@ def test_findings_exit_code_is_not_reported_as_scan_failure(
     assert proc.returncode == 0
     assert "❌ Semgrep scan failed" not in proc.stdout
     assert "**Analysis errors:** 0" in proc.stdout
+
+
+def test_trusted_path_excludes_suppressed_findings(tmp_path, run_quality_script, write_json):
+    write_json(
+        tmp_path / "semgrep.raw.sarif",
+        {
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {"driver": {"name": "semgrep"}},
+                "results": [suppressed_finding("cps/a.py", "error")],
+            }],
+        },
+    )
+    (tmp_path / "scan-exit-code.txt").write_text("1\n", encoding="utf-8")
+    changed = tmp_path / "changed-files.txt"
+    changed.write_text("cps/a.py\n", encoding="utf-8")
+
+    proc = run_quality_script(
+        "semgrep_pr_comment.py",
+        tmp_path,
+        env={
+            "CHANGED_FILES_FILE": str(changed),
+            "RAW_SARIF_PATH": "semgrep.raw.sarif",
+            "SCAN_EXIT_PATH": "scan-exit-code.txt",
+            "ANALYZE_RESULT": "success",
+        },
+    )
+
+    assert proc.returncode == 0
+    out = proc.stdout
+    assert "| ✅ | 0 | 0 | 0 | 0 |" in out
+    assert "**Whole-solution issues:** 0 · **In changed files:** 0" in out
+    assert "**Suppressed in source:** 1" in out
+
+
+def test_legacy_path_reports_suppressed_count_from_scope(tmp_path, run_quality_script, write_json):
+    results = tmp_path / "semgrep-results"
+    results.mkdir()
+    write_json(
+        results / "semgrep.sarif",
+        {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "semgrep"}}, "results": []}]},
+    )
+    write_json(
+        results / "scope.json",
+        {
+            "scoped": False,
+            "reason": "unknown",
+            "scan_ok": True,
+            "scan_exit": 0,
+            "total_all": 120,
+            "suppressed": 1,
+            "warnings": 0,
+            "warning_detail": {},
+            "exec_errors": 0,
+        },
+    )
+
+    proc = run_quality_script("semgrep_pr_comment.py", tmp_path, env={"ANALYZE_RESULT": "success"})
+
+    assert proc.returncode == 0
+    assert "| ✅ | 0 | 0 | 0 | 0 |" in proc.stdout
+    assert "**Whole-solution issues:** 120 · **In changed files:** 0" in proc.stdout
+    assert "**Suppressed in source:** 1" in proc.stdout
 
 
 def test_scope_line_without_base_and_head_hashes(tmp_path, run_quality_script, write_json):

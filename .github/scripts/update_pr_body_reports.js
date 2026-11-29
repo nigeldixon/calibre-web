@@ -8,6 +8,7 @@ const SUMMARY_MARKER = C.summaryMarker;
 const REPORT_HEADINGS = C.headings;
 const ISSUES_LABEL = C.labels.issues;
 const CHANGED_LABEL = C.labels.changed;
+const SUPPRESSED_LABEL = C.labels.suppressed;
 const ERRORS_LABEL = C.labels.errors;
 const WARNINGS_LABEL = C.labels.warnings;
 const ANALYZE_LABEL = C.labels.analyze;
@@ -31,7 +32,10 @@ const REPORT_DEFS = {
     requiredFiles: [
       '.github/workflows/semgrep.yml',
       '.github/scripts/semgrep_filter_sarif.py',
+      '.github/scripts/semgrep_pr_comment.py',
       '.github/scripts/sarif_validation.py',
+      '.github/scripts/report_constants.py',
+      '.github/scripts/report_constants.json',
       '.semgrepignore',
       '.gitignore',
     ],
@@ -448,6 +452,7 @@ module.exports = {
   SUMMARY_MARKER,
   ISSUES_LABEL,
   CHANGED_LABEL,
+  SUPPRESSED_LABEL,
   ERRORS_LABEL,
   WARNINGS_LABEL,
   ANALYZE_LABEL,

@@ -44,6 +44,12 @@ def valid_location(loc):
     return valid_artifact_location((phys or {}).get("artifactLocation"))
 
 
+def is_suppressed(result):
+    """True when a SARIF result carries an in-source suppression."""
+    suppressions = result.get("suppressions") if isinstance(result, dict) else None
+    return isinstance(suppressions, list) and bool(suppressions)
+
+
 def valid_result_shape(result):
     if not isinstance(result, dict):
         return False
