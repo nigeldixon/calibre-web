@@ -1104,7 +1104,7 @@ def HandleChapterForm(book_uuid):
     initial_custom_location = request.form.get("initial_location_custom", "").strip()
     if not name or len(name) > 200:
         return form_response(
-            name[:200], "", "",
+            name[:200], selected_location, custom_location,
             error="Enter a chapter name (200 characters or fewer).",
             status=400,
             initial_location=initial_location,

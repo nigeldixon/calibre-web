@@ -350,6 +350,43 @@ def test_chapter_form_get_prefills_detected_location(monkeypatch, tmp_path):
     assert 'name="initial_location_custom" value="chapter1.xhtml"' in body
 
 
+def test_chapter_name_validation_keeps_prefilled_location(monkeypatch, tmp_path):
+    application, token, path, _, _ = _prepare(monkeypatch, tmp_path)
+    client = application.test_client()
+    base = f"/kobo/{token}/chapters/chapter-book-uuid"
+
+    response = client.get(
+        base + "?location=OEBPS%2Fchapter1.xhtml%23kobo.1.1")
+    assert (
+        '<input type="hidden" name="location" value="chapter1.xhtml">'
+        in response.get_data(as_text=True)
+    )
+
+    invalid = client.post(base, data={
+        "name": "   ",
+        "location": "chapter1.xhtml",
+        "initial_location": "chapter1.xhtml",
+        "initial_location_custom": "chapter1.xhtml",
+    })
+    assert invalid.status_code == 400
+    assert "Enter a chapter name" in invalid.get_data(as_text=True)
+    assert (
+        '<input type="hidden" name="location" value="chapter1.xhtml">'
+        in invalid.get_data(as_text=True)
+    )
+
+    saved = client.post(base, data={
+        "name": "Recovered mark",
+        "location": "chapter1.xhtml",
+        "initial_location": "chapter1.xhtml",
+        "initial_location_custom": "chapter1.xhtml",
+    })
+
+    assert saved.status_code == 200
+    assert "Chapter mark saved" in saved.get_data(as_text=True)
+    assert _last_ncx_src(path) == "chapter1.xhtml"
+
+
 def test_chapter_form_shows_book_details_cover_existing_toc_and_warning(monkeypatch, tmp_path):
     application, token, path, _, _ = _prepare(monkeypatch, tmp_path)
     target = kobo.epub_chapters.normalize_location("chapter1.xhtml", "OEBPS")
