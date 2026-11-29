@@ -419,7 +419,7 @@ def test_metadata_only_edit_sends_changed_product_metadata_without_entitlement(m
         id=42,
         uuid="metadata-uuid",
         timestamp=datetime(2020, 1, 1),
-        last_modified=datetime(2024, 1, 2),
+        last_modified=datetime(2024, 1, 2, tzinfo=timezone.utc),
         path="Author/Book",
         data=[SimpleNamespace(name="book", format="EPUB", uncompressed_size=5)],
     )
@@ -427,7 +427,7 @@ def test_metadata_only_edit_sends_changed_product_metadata_without_entitlement(m
         Books=book,
         is_archived=False,
         last_modified=None,
-        date_added=datetime(2020, 1, 1),
+        date_added=datetime(2020, 1, 1, tzinfo=timezone.utc),
     )
     query = RecordingQuery(rows=[row], count=0)
     reading_state_model = SimpleNamespace(

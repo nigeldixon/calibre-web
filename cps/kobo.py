@@ -302,12 +302,12 @@ def HandleSyncRequest():
             "BookMetadata": metadata,
         }
 
-        ts_created = book.Books.timestamp.replace(tzinfo=None)
-
-        try:
-            ts_created = max(ts_created, book.date_added)
-        except AttributeError:
-            pass
+        ts_created = _naive_utc(book.Books.timestamp)
+        date_added = _naive_utc(getattr(book, "date_added", None))
+        if ts_created is None:
+            ts_created = date_added or datetime.min
+        elif date_added is not None:
+            ts_created = max(ts_created, date_added)
 
         binary_changed = book_binary_changed_with_edit(book.Books)
         # A book already on the device is an update even when the device's
@@ -362,31 +362,29 @@ def HandleSyncRequest():
         # Reading state for a metadata-only update is emitted separately below;
         # a ChangedProductMetadata command must not carry it.
 
-        effective_last_modified = book.Books.last_modified or book.Books.timestamp
+        effective_last_modified = _naive_utc(
+            book.Books.last_modified or book.Books.timestamp)
         if effective_last_modified:
             new_books_last_modified = max(
-                effective_last_modified.replace(tzinfo=None), new_books_last_modified
+                effective_last_modified, new_books_last_modified
             )
-        archived_timestamp = getattr(book, "last_modified", None)
+        archived_timestamp = _naive_utc(getattr(book, "last_modified", None))
         if archived_timestamp:
             new_books_last_modified = max(
-                new_books_last_modified, archived_timestamp.replace(tzinfo=None)
+                new_books_last_modified, archived_timestamp
             )
-        try:
-            new_books_last_modified = max(
-                new_books_last_modified, book.date_added
-            )
-        except AttributeError:
-            pass
+        date_added = _naive_utc(getattr(book, "date_added", None))
+        if date_added:
+            new_books_last_modified = max(new_books_last_modified, date_added)
 
         new_books_last_created = max(ts_created, new_books_last_created)
         kobo_sync_status.add_synced_books(book.Books.id)
 
     for archived in books:
-        archived_timestamp = getattr(archived, "last_modified", None)
+        archived_timestamp = _naive_utc(getattr(archived, "last_modified", None))
         if archived.is_archived and archived_timestamp:
             new_archived_last_modified = max(
-                new_archived_last_modified, archived_timestamp.replace(tzinfo=None)
+                new_archived_last_modified, archived_timestamp
             )
 
     # no. of books returned
