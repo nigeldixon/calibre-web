@@ -73,9 +73,9 @@ def pending_redownload_device_key():
     """Identity for the pending Preview-to-Full exchange on one Kobo device."""
     device_id = request.headers.get("X-Kobo-DeviceId", "") or ""
     auth_token = get_auth_token() or ""
-    # This key is stored in the pending-redownload table and never returned as
-    # an HTTP response, so the Flask XSS rule does not apply here.
-    return "{}:{}".format(auth_token, device_id)  # nosemgrep: python.flask.security.audit.directly-returned-format-string.directly-returned-format-string
+    # This is an internal database key, not response content. Join the opaque
+    # values directly so request data is never used as a formatted string.
+    return ":".join((auth_token, device_id))
 
 
 KOBO_IMAGEHOST_URL = "https://cdn.kobo.com/book-images"

@@ -230,6 +230,15 @@ def test_get_download_url_for_book_adds_utc_timestamp_for_naive_datetime(monkeyp
     assert url == f"https://example.com:8081/kobo/token/download/12/epub?v={version}"
 
 
+def test_pending_redownload_device_key_joins_token_and_header(monkeypatch, app):
+    monkeypatch.setattr(kobo, "get_auth_token", lambda: "token")
+
+    with app.test_request_context("/", headers={"X-Kobo-DeviceId": "device"}):
+        assert kobo.pending_redownload_device_key() == "token:device"
+    with app.test_request_context("/"):
+        assert kobo.pending_redownload_device_key() == "token:"
+
+
 def test_get_download_url_for_book_accepts_aware_datetime_string_and_bad_version(monkeypatch, app):
     app.wsgi_app.is_proxied = False
     monkeypatch.setattr(kobo, "get_auth_token", lambda: "token")
