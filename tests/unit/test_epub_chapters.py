@@ -338,6 +338,47 @@ def test_clean_relative_member_normalizes_dot_segments():
         epub_chapters._clean_relative_member("../secret.xhtml", "OEBPS")
 
 
+def test_toc_target_resolves_parent_relative_href():
+    target = epub_chapters._toc_target(
+        "../chapter1.xhtml#page2", "OEBPS/Text/nav.xhtml", "OEBPS")
+
+    assert target.href == "chapter1.xhtml"
+    assert target.fragment == "page2"
+    # Going above the OPF directory is fine as long as the archive root is
+    # not left.
+    above_opf = epub_chapters._toc_target(
+        "../../cover.xhtml", "OEBPS/Text/nav.xhtml", "OEBPS")
+    assert above_opf.href == "../cover.xhtml"
+
+
+def test_toc_target_rejects_href_outside_archive_root():
+    with pytest.raises(epub_chapters.ChapterLocationError,
+                       match="leaves the book root"):
+        epub_chapters._toc_target(
+            "../../../outside.xhtml", "OEBPS/Text/nav.xhtml", "OEBPS")
+
+
+def test_read_toc_entries_includes_parent_relative_nav_links(tmp_path):
+    epub_path = tmp_path / "nested-nav.epub"
+    opf = OPF.replace('href="nav.xhtml"', 'href="Text/nav.xhtml"')
+    nav = NAV.replace('href="chapter1.xhtml"', 'href="../chapter1.xhtml"')
+    with zipfile.ZipFile(epub_path, "w") as epub:
+        info = zipfile.ZipInfo("mimetype")
+        info.compress_type = zipfile.ZIP_STORED
+        epub.writestr(info, b"application/epub+zip")
+        epub.writestr("META-INF/container.xml", CONTAINER)
+        epub.writestr("OEBPS/content.opf", opf)
+        epub.writestr("OEBPS/Text/nav.xhtml", nav)
+        epub.writestr("OEBPS/chapter1.xhtml", CHAPTER)
+
+    structure = epub_chapters.read_epub_structure(epub_path)
+
+    assert structure.nav_path == "OEBPS/Text/nav.xhtml"
+    entries = epub_chapters.read_toc_entries(epub_path, structure=structure)
+    assert [entry["path"] for entry in entries] == ["chapter1.xhtml"]
+    assert entries[0]["label"] == "Chapter 1"
+
+
 def test_text_content_handles_missing_element():
     assert epub_chapters._text_content(None) == ""
 

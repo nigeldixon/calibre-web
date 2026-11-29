@@ -157,6 +157,28 @@ def _clean_relative_member(raw_path, opf_dir):
     return '/'.join(parts)
 
 
+def _resolve_toc_member(raw_path, toc_member):
+    """Resolve a TOC href relative to its own directory, not the OPF."""
+    path = raw_path.strip().replace('\\', '/')
+    if not path or path.startswith('/') or _SCHEME_RE.match(path):
+        raise ChapterLocationError("Invalid TOC href")
+
+    parts = [item for item in posixpath.dirname(toc_member).split('/') if item]
+    for part in posixpath.normpath(path).split('/'):
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            if not parts:
+                raise ChapterLocationError("TOC href leaves the book root")
+            parts.pop()
+        else:
+            parts.append(part)
+
+    if not parts:
+        raise ChapterLocationError("TOC href does not name a chapter")
+    return '/'.join(parts)
+
+
 def _text_content(element):
     if element is None:
         return ''
@@ -501,10 +523,7 @@ def _read_member(epub_path, member):
 def _toc_target(href, toc_member, opf_dir):
     """Convert an href inside a TOC document to an OPF-relative target."""
     split = urlsplit(href or '')
-    path = _clean_relative_member(unquote(split.path), None)
-    toc_dir = posixpath.dirname(toc_member)
-    archive_path = posixpath.normpath(
-        posixpath.join(toc_dir, path) if toc_dir else path)
+    archive_path = _resolve_toc_member(unquote(split.path), toc_member)
     if opf_dir:
         archive_path = posixpath.relpath(archive_path, start=opf_dir)
     return ChapterTarget(
