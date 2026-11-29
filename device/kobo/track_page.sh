@@ -145,19 +145,25 @@ write_state() {
 handle_view() {
     new_view=$1
     [ -n "$new_view" ] || return 0
-    if [ "$new_view" != "$view" ]; then
-        # A fresh ReadingView means a newly opened book. Start its chapter
-        # count from the bookmark that was current when the book was opened.
+    # The first ndbCurrentView call after startup must be treated like a view
+    # change: Nickel can open another book while the tracker is stopped, so a
+    # persisted ReadingView state may no longer describe the open book.
+    if [ -n "$startup" ] || [ "$new_view" != "$view" ]; then
         if [ "$new_view" = "ReadingView" ]; then
-            page=
-            last_page=
-            max_page=
-            resets=0
-            uuid=
-            title=
+            previous_uuid=$uuid
             capture_current_book || log "could not read $DB"
             [ -n "$uuid" ] || log "could not capture current book UUID"
+            # Keep the count when a restart found the same book; otherwise a
+            # fresh ReadingView means a newly opened book and its chapter
+            # count starts from the bookmark current when the book opened.
+            if [ -z "$startup" ] || [ "$previous_uuid" != "$uuid" ]; then
+                page=
+                last_page=
+                max_page=
+                resets=0
+            fi
         fi
+        startup=
         view=$new_view
         write_state || log "could not write $STATE"
     fi
@@ -365,6 +371,7 @@ if [ -z "$QNDB" ]; then
 fi
 
 log "page tracker started"
+startup=1
 
 # NickelDBus only emits the reader signals after ndbCurrentView has been
 # called. Call it before every subscription so a NickelDBus restart cannot

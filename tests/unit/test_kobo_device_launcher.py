@@ -921,6 +921,89 @@ def test_tracker_captures_current_book_when_reader_opens(device):
     assert any("ContentType=6" in call[1] for call in sqlite_calls(device))
 
 
+def test_tracker_recaptures_book_when_restarted_in_reader(device):
+    old_uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    (device.addon / "page-state.txt").write_text(
+        "\n".join([
+            "view=ReadingView",
+            "page=12",
+            f"uuid={old_uuid}",
+            "title=Old book",
+            "last_page=12",
+            "max_page=12",
+            "resets=3",
+            "updated=0",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    write_stub(
+        device.bin_dir / "qndb",
+        "\n".join([
+            'if [ "$1" = "-m" ]; then',
+            '    printf "ReadingView\\n"',
+            "    exit 0",
+            "fi",
+            "printf 'rvPageChanged 3\\n'",
+        ]) + "\n",
+    )
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_tracker(device)
+
+    state = {}
+    for line in (device.addon / "page-state.txt").read_text(encoding="utf-8").splitlines():
+        key, _, value = line.partition("=")
+        state[key] = value
+    assert state["view"] == "ReadingView"
+    assert state["uuid"] == DEFAULT_UUID
+    assert state["title"] == "Dracula"
+    assert state["page"] == "3"
+    assert state["last_page"] == "3"
+    assert state["max_page"] == "3"
+    assert state["resets"] == "0"
+    assert any("ContentType=6" in call[1] for call in sqlite_calls(device))
+
+
+def test_tracker_keeps_counters_when_restarted_on_same_book(device):
+    (device.addon / "page-state.txt").write_text(
+        "\n".join([
+            "view=ReadingView",
+            "page=12",
+            f"uuid={DEFAULT_UUID}",
+            "title=Dracula",
+            "last_page=12",
+            "max_page=12",
+            "resets=3",
+            "updated=0",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    write_stub(
+        device.bin_dir / "qndb",
+        "\n".join([
+            'if [ "$1" = "-m" ]; then',
+            '    printf "ReadingView\\n"',
+            "    exit 0",
+            "fi",
+            "printf 'rvPageChanged 13\\n'",
+        ]) + "\n",
+    )
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_tracker(device)
+
+    state = {}
+    for line in (device.addon / "page-state.txt").read_text(encoding="utf-8").splitlines():
+        key, _, value = line.partition("=")
+        state[key] = value
+    assert state["uuid"] == DEFAULT_UUID
+    assert state["page"] == "13"
+    assert state["last_page"] == "13"
+    assert state["max_page"] == "13"
+    assert state["resets"] == "3"
+    assert state["updated"] != "0"
+
+
 def test_tracker_falls_back_when_bundled_sqlite_dies_with_sigill(device):
     write_stub(
         device.addon / "sqlite3-armv7",
