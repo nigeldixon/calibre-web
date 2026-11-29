@@ -81,6 +81,11 @@ def pending_redownload_device_key():
 KOBO_IMAGEHOST_URL = "https://cdn.kobo.com/book-images"
 
 SYNC_ITEM_LIMIT = 100
+# Nickel only auto-downloads the first five NewEntitlement entries in a sync
+# response, but it preflights the size of every offered book. Offering a whole
+# library at once makes it report "Your eReader is Full" before it downloads
+# anything, so send new books in small batches and continue the sync afterwards.
+NEW_ENTITLEMENT_LIMIT = 5
 
 kobo = Blueprint("kobo", __name__, url_prefix="/kobo/<auth_token>")
 kobo_auth.disable_failed_auth_redirect_for_blueprint(kobo)
@@ -282,10 +287,17 @@ def HandleSyncRequest():
 
     reading_states_in_new_entitlements = []
     books = changed_entries.limit(SYNC_ITEM_LIMIT).all()
-    # The cursor must come from the last row of this ordered page. Pending
-    # re-downloads are appended below with their own timestamps, so taking the
-    # maximum id over the combined list could skip books later in the page.
-    books_last_id = books[-1].Books.id if books else -1
+    # A book with both EPUB and KEPUB is returned once per format outside the
+    # shelf filter. One entitlement per book is enough; duplicates make Nickel
+    # queue the same download twice.
+    seen_book_ids = set()
+    deduped_books = []
+    for row in books:
+        if row.Books.id in seen_book_ids:
+            continue
+        seen_book_ids.add(row.Books.id)
+        deduped_books.append(row)
+    books = deduped_books
 
     # A rewritten book is offered as Preview first so Nickel drops the old
     # download. The next request must send it as New so Nickel fetches the
@@ -301,10 +313,12 @@ def HandleSyncRequest():
                     is_archived=False,
                     last_modified=None,
                     date_added=pending_book.timestamp,
+                    pending_addition=True,
                 ))
 
-    log.debug("Books to Sync: {}".format(len(books)))
-    cont_sync = False
+    # Prepare all entries before emitting any of them. A capped batch must not
+    # advance the sync cursor past books that were deferred to the next page.
+    prepared = []
     for book in books:
         formats = [data.format for data in book.Books.data]
         if 'KEPUB' not in formats and config.config_kepubifypath and 'EPUB' in formats:
@@ -340,7 +354,38 @@ def HandleSyncRequest():
         metadata_only = not is_new and not archive_changed and not binary_changed
         reading_state_changed = kobo_reading_state.last_modified > sync_token.reading_state_last_modified
 
-        if metadata_only and not pending:
+        prepared.append({
+            "book": book,
+            "entitlement": entitlement,
+            "metadata": metadata,
+            "ts_created": ts_created,
+            "binary_changed": binary_changed,
+            "is_new": is_new,
+            "pending": pending,
+            "force_new": force_new,
+            "metadata_only": metadata_only,
+            "reading_state_changed": reading_state_changed,
+            "kobo_reading_state": kobo_reading_state,
+        })
+
+    log.debug("Books to Sync: {}".format(len(prepared)))
+    cont_sync = False
+    defer_new_entitlements = False
+    new_entitlements = 0
+    emitted_books = []
+    for item in prepared:
+        book = item["book"]
+        is_new_offer = item["force_new"] or item["is_new"]
+        if is_new_offer and new_entitlements >= NEW_ENTITLEMENT_LIMIT:
+            # Defer this book and everything after it. The device asks for the
+            # rest with X-Kobo-sync: continue.
+            cont_sync = True
+            defer_new_entitlements = True
+            break
+
+        metadata = item["metadata"]
+        entitlement = item["entitlement"]
+        if item["metadata_only"] and not item["pending"]:
             # ChangedEntitlement invalidates the downloaded file on the device
             # without updating its metadata. A metadata-only edit must use
             # ChangedProductMetadata instead, so the book stays downloaded.
@@ -349,21 +394,23 @@ def HandleSyncRequest():
             })
             log.debug("Kobo: metadata-only update for book id %s", book.Books.id)
         else:
-            if reading_state_changed:
-                entitlement["ReadingState"] = get_kobo_reading_state_response(book.Books, kobo_reading_state)
-                new_reading_state_last_modified = max(new_reading_state_last_modified, kobo_reading_state.last_modified)
+            if item["reading_state_changed"]:
+                entitlement["ReadingState"] = get_kobo_reading_state_response(
+                    book.Books, item["kobo_reading_state"])
+                new_reading_state_last_modified = max(
+                    new_reading_state_last_modified, item["kobo_reading_state"].last_modified)
                 reading_states_in_new_entitlements.append(book.Books.id)
 
-            if force_new:
+            if item["force_new"]:
                 # Second half of the Preview-to-Full exchange. Accessibility
                 # changed on the device, so Nickel downloads the new file.
                 sync_results.append({"NewEntitlement": entitlement})
                 kobo_sync_status.consume_pending_redownload(
                     book.Books.id, pending_device)
                 log.debug("Kobo: completing pending re-download for book id %s", book.Books.id)
-            elif is_new:
+            elif item["is_new"]:
                 sync_results.append({"NewEntitlement": entitlement})
-            elif binary_changed and not book.is_archived:
+            elif item["binary_changed"] and not book.is_archived:
                 # ChangedEntitlement drops the old download; the Full message
                 # must wait for the next sync request to trigger re-download.
                 sync_results.append(_preview_update_entitlement(entitlement))
@@ -376,6 +423,10 @@ def HandleSyncRequest():
 
         # Reading state for a metadata-only update is emitted separately below;
         # a ChangedProductMetadata command must not carry it.
+
+        if is_new_offer:
+            new_entitlements += 1
+        emitted_books.append(book)
 
         effective_last_modified = _naive_utc(
             book.Books.last_modified or book.Books.timestamp)
@@ -392,10 +443,17 @@ def HandleSyncRequest():
         if date_added:
             new_books_last_modified = max(new_books_last_modified, date_added)
 
-        new_books_last_created = max(ts_created, new_books_last_created)
+        new_books_last_created = max(item["ts_created"], new_books_last_created)
         kobo_sync_status.add_synced_books(book.Books.id)
 
-    for archived in books:
+    # The cursor must come from the last changed-page book actually emitted:
+    # not from a deferred row later in the page, and not from a pending
+    # re-download appended after the page was read.
+    paged_books = [book for book in emitted_books
+                   if not getattr(book, "pending_addition", False)]
+    books_last_id = paged_books[-1].Books.id if paged_books else -1
+
+    for archived in emitted_books:
         archived_timestamp = _naive_utc(getattr(archived, "last_modified", None))
         if archived.is_archived and archived_timestamp:
             new_archived_last_modified = max(
@@ -449,7 +507,11 @@ def HandleSyncRequest():
     sync_token.books_last_modified = new_books_last_modified
     sync_token.books_last_id = books_last_id
     sync_token.archive_last_modified = new_archived_last_modified
-    sync_token.reading_state_last_modified = new_reading_state_last_modified
+    # A deferred new book may carry an older reading-state timestamp than a
+    # book emitted earlier in this page. Advancing this cursor here would lose
+    # that update permanently; leave it for the continuation request.
+    if not defer_new_entitlements:
+        sync_token.reading_state_last_modified = new_reading_state_last_modified
 
     return generate_sync_response(sync_token, sync_results, cont_sync)
 
@@ -1168,6 +1230,19 @@ def get_book_format_binary_version(book, book_data):
         return str(book_data.uncompressed_size or 0)
 
 
+def get_book_format_size(book, book_data):
+    """Report the bytes Nickel will actually download.
+
+    Calibre's ``uncompressed_size`` can be stale after manual file edits, and
+    it describes uncompressed content rather than the EPUB/KEPUB on disk. A
+    wrong size makes Nickel misjudge free space before it starts any download.
+    """
+    try:
+        return os.stat(_book_format_path(book, book_data)).st_size
+    except (OSError, TypeError, AttributeError):
+        return book_data.uncompressed_size
+
+
 def _naive_utc(timestamp):
     if timestamp is None or timestamp.tzinfo is None:
         return timestamp
@@ -1374,7 +1449,7 @@ def get_metadata(book):
                 download_urls.append(
                     {
                         "Format": kobo_format,
-                        "Size": book_data.uncompressed_size,
+                        "Size": get_book_format_size(book, book_data),
                         "Url": get_download_url_for_book(book.id, book_data.format,
                                                        get_book_format_binary_version(book, book_data)),
                         # The Kobo forma accepts platforms: (Generic, Android)

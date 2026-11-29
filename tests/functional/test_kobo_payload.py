@@ -260,7 +260,7 @@ def test_kobo_metadata_payload_uses_generated_token_and_binary_version(monkeypat
     assert metadata["DownloadUrls"] == [
         {
             "Format": kobo_format,
-            "Size": 1234,
+            "Size": book_file_size,
             "Url": expected_url,
             "Platform": "Generic",
         }
