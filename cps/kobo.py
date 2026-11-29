@@ -215,6 +215,37 @@ def book_change_filter(sync_token, change_timestamp):
     return change_timestamp > sync_token.books_last_modified
 
 
+def _changed_entry_timestamp(row):
+    """Recreate the SQL change timestamp used to order sync rows."""
+    book = row.Books
+    book_timestamp = getattr(book, "last_modified", None) or getattr(book, "timestamp", None)
+    candidates = (
+        book_timestamp,
+        getattr(row, "last_modified", None),
+        getattr(row, "date_added", None),
+    )
+    values = [_naive_utc(value) for value in candidates if value is not None]
+    return max(values) if values else None
+
+
+def _dedupe_changed_books(books):
+    """Return one row per book, using that book's latest change row.
+
+    Shelf-mode queries can return several rows for a book with different
+    ``date_added`` values. Keeping the first row would leave a newer timestamp
+    behind the cursor and offer the same book again on the next sync.
+    """
+    latest = {}
+    for row in books:
+        timestamp = _changed_entry_timestamp(row) or datetime.min
+        book_id = row.Books.id
+        previous = latest.get(book_id)
+        if previous is None or timestamp > previous[0]:
+            latest[book_id] = (timestamp, row)
+    return [row for _, row in sorted(
+        latest.values(), key=lambda item: (item[0], item[1].Books.id))]
+
+
 @kobo.route("/v1/library/sync")
 @requires_kobo_auth
 def HandleSyncRequest():
@@ -286,18 +317,7 @@ def HandleSyncRequest():
                            .order_by(db.Books.id))
 
     reading_states_in_new_entitlements = []
-    books = changed_entries.limit(SYNC_ITEM_LIMIT).all()
-    # A book with both EPUB and KEPUB is returned once per format outside the
-    # shelf filter. One entitlement per book is enough; duplicates make Nickel
-    # queue the same download twice.
-    seen_book_ids = set()
-    deduped_books = []
-    for row in books:
-        if row.Books.id in seen_book_ids:
-            continue
-        seen_book_ids.add(row.Books.id)
-        deduped_books.append(row)
-    books = deduped_books
+    books = _dedupe_changed_books(changed_entries.limit(SYNC_ITEM_LIMIT).all())
 
     # A rewritten book is offered as Preview first so Nickel drops the old
     # download. The next request must send it as New so Nickel fetches the
@@ -428,20 +448,11 @@ def HandleSyncRequest():
             new_entitlements += 1
         emitted_books.append(book)
 
-        effective_last_modified = _naive_utc(
-            book.Books.last_modified or book.Books.timestamp)
+        effective_last_modified = _changed_entry_timestamp(book)
         if effective_last_modified:
             new_books_last_modified = max(
                 effective_last_modified, new_books_last_modified
             )
-        archived_timestamp = _naive_utc(getattr(book, "last_modified", None))
-        if archived_timestamp:
-            new_books_last_modified = max(
-                new_books_last_modified, archived_timestamp
-            )
-        date_added = _naive_utc(getattr(book, "date_added", None))
-        if date_added:
-            new_books_last_modified = max(new_books_last_modified, date_added)
 
         new_books_last_created = max(item["ts_created"], new_books_last_created)
         kobo_sync_status.add_synced_books(book.Books.id)

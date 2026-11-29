@@ -1609,7 +1609,7 @@ def test_sync_batches_new_entitlements_and_skips_duplicate_formats(monkeypatch, 
 
     monkeypatch.setattr(kobo, "generate_sync_response", capture_response)
 
-    def make_row(book_id):
+    def make_row(book_id, date_added=None):
         book = SimpleNamespace(
             id=book_id,
             uuid="uuid-{}".format(book_id),
@@ -1622,10 +1622,13 @@ def test_sync_batches_new_entitlements_and_skips_duplicate_formats(monkeypatch, 
             Books=book,
             is_archived=False,
             last_modified=None,
-            date_added=None,
+            date_added=date_added,
         )
 
-    rows = [make_row(book_id) for book_id in (1, 2, 2, 3, 4, 5, 6, 7)]
+    paged_rows = [make_row(book_id) for book_id in (1, 2, 2, 3, 4, 5, 6, 7)]
+    # A book on two Kobo shelves has a second row with a newer date_added.
+    # Dedup must keep that row so the cursor does not leave it for next sync.
+    rows = paged_rows + [make_row(5, date_added=datetime(2024, 1, 6, 12))]
     query = RecordingQuery(rows=rows, count=len(rows))
     books_model = SimpleNamespace(
         id=column("books.id"),
@@ -1673,14 +1676,14 @@ def test_sync_batches_new_entitlements_and_skips_duplicate_formats(monkeypatch, 
     assert offered_ids == ["uuid-{}".format(book_id) for book_id in (1, 2, 3, 4, 5)]
     # The cursor must not advance into the deferred part of the page.
     assert token.books_last_id == 5
-    assert token.books_last_modified == datetime(2024, 1, 6)
+    assert token.books_last_modified == datetime(2024, 1, 6, 12)
     assert token.books_last_created == datetime.min
     # Deferred books 6 and 7 have reading states; freezing the cursor keeps
     # them available to the continuation request instead of losing them.
     assert token.reading_state_last_modified == datetime(2024, 1, 1)
 
     sync_results.clear()
-    query.rows = rows[-2:]
+    query.rows = paged_rows[-2:]
     query._count = len(query.rows)
     with app.test_request_context("/kobo/token/v1/library/sync"):
         assert _unwrap(kobo.HandleSyncRequest)() == "sync-response"
@@ -1689,5 +1692,6 @@ def test_sync_batches_new_entitlements_and_skips_duplicate_formats(monkeypatch, 
     offered_ids = [item["NewEntitlement"]["BookEntitlement"]["Id"] for item in sync_results]
     assert offered_ids == ["uuid-6", "uuid-7"]
     assert token.books_last_id == 7
+    assert token.books_last_modified == datetime(2024, 1, 8)
     assert token.books_last_created == datetime(2024, 1, 8)
     assert token.reading_state_last_modified == datetime(2024, 1, 8)
