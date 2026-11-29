@@ -683,7 +683,7 @@ def test_launcher_reports_when_server_is_unreachable(device):
 def kepub_sqlite_rows():
     return "\n".join(
         [
-            f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml-0", "899",
+            f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml-1", "899",
             "application/x-kobo-epub+zip", DEFAULT_UUID, "Dracula",
             "0", "1", "", "", "device-user",
             f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml", "9",
@@ -734,7 +734,7 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
             "INSERT INTO content (ContentID, ContentType, MimeType, ___UserID, "
             "VolumeIndex) VALUES (?, '899', 'application/x-kobo-epub+zip', "
             "'device-user', 0)",
-            (f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml-0",))
+            (f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml-1",))
         connection.execute(
             "INSERT INTO content (ContentID, ContentType, MimeType, ___UserID, "
             "VolumeIndex) VALUES (?, '9', 'application/xhtml+xml', "
@@ -790,6 +790,106 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
     assert book_row == (
         2, "OEBPS/chapter1.xhtml#kobo.1.1",
     )
+
+
+def test_launcher_preserves_nested_kepub_path_in_new_toc_row(device):
+    target = "Text/kcc-0016-kcc-x.xhtml"
+    native_id = f"{DEFAULT_UUID}!OEBPS!Text/kcc-0001-kcc-x.xhtml-1"
+    content_id = f"{DEFAULT_UUID}!OEBPS!{target}"
+    expected_id = f"{content_id}-1"
+    device.db.write_bytes(b"")
+    with sqlite3.connect(device.db) as connection:
+        connection.execute(
+            """
+            CREATE TABLE content (
+                ContentID TEXT PRIMARY KEY,
+                ContentType TEXT,
+                MimeType TEXT,
+                BookID TEXT,
+                BookTitle TEXT,
+                Title TEXT,
+                Attribution TEXT,
+                adobe_location TEXT,
+                IsEncrypted BOOL,
+                FirstTimeReading BOOL,
+                ParagraphBookmarked INTEGER,
+                BookmarkWordOffset INTEGER,
+                VolumeIndex INTEGER,
+                ___NumPages INTEGER,
+                ReadStatus INTEGER,
+                ___UserID TEXT NOT NULL,
+                ___FileOffset INTEGER,
+                ___FileSize INTEGER,
+                ___PercentRead INTEGER,
+                Depth INTEGER,
+                ChapterIDBookmarked TEXT,
+                NumShortcovers INTEGER,
+                DateModified TEXT
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO content (ContentID, ContentType, MimeType, ___UserID, "
+            "Title, VolumeIndex, Depth, ChapterIDBookmarked) "
+            "VALUES (?, '899', 'application/x-kobo-epub+zip', 'device-user', "
+            "'Existing', 4, 1, ?)",
+            (native_id, f"{DEFAULT_UUID}!OEBPS!Text/kcc-0001-kcc-x.xhtml"))
+        connection.execute(
+            "INSERT INTO content (ContentID, ContentType, MimeType, ___UserID, "
+            "VolumeIndex) VALUES (?, '9', 'application/xhtml+xml', "
+            "'device-user', 16)", (content_id,))
+        connection.execute(
+            "INSERT INTO content (ContentID, ContentType, MimeType, ___UserID, "
+            "VolumeIndex, DateModified) "
+            "VALUES (?, '899', 'application/x-kobo-epub+zip', '', 99, "
+            "'0000-00-00T00:00:00.000')", (f"{content_id}-99",))
+
+    device.env["KOBO_SQLITE_CHAPTER_ROWS"] = "\n".join([
+        native_id, "899", "application/x-kobo-epub+zip", DEFAULT_UUID,
+        "Dracula", "4", "1",
+        f"{DEFAULT_UUID}!OEBPS!Text/kcc-0001-kcc-x.xhtml", "", "device-user",
+        content_id, "9", "application/xhtml+xml", DEFAULT_UUID, "Dracula",
+        "16", "0", "", "", "device-user",
+    ])
+    device.env["KOBO_RESULT_ATTEMPTS"] = "2"
+    device.env["KOBO_RESULT_INTERVAL"] = "0"
+    device.env["KOBO_RESULT_RESPONSE"] = (
+        f"saved=1\nname=New mark\nlocation={target}#kobo.1.1")
+
+    result = run_launcher(device)
+
+    assert result.returncode == 0, result.stderr
+    calls = sqlite_calls(device)
+    cleanup = [call for call in calls
+               if any("DELETE FROM content" in line for line in call)]
+    writes = [call for call in calls
+              if any("INSERT INTO content" in line for line in call)]
+    assert cleanup
+    assert len(writes) == 1
+    sql = "\n".join(writes[0][1:])
+    assert f"'{expected_id}'" in sql
+    assert f"NULLIF('{content_id}','')" in sql
+    assert "application/x-kobo-epub+zip" in sql
+    assert "application/xhtml+xml" not in sql
+    assert "Text!kcc-0016" not in sql
+    assert "VolumeIndex = 5" in sql
+
+    with sqlite3.connect(device.db) as connection:
+        connection.executescript("\n".join(cleanup[0][1:]))
+        connection.executescript(sql)
+        row = connection.execute(
+            "SELECT ContentType, MimeType, Title, VolumeIndex, Depth, "
+            "ChapterIDBookmarked, ___UserID FROM content WHERE ContentID = ?",
+            (expected_id,)).fetchone()
+        stale = connection.execute(
+            "SELECT COUNT(*) FROM content WHERE ContentID = ?",
+            (f"{content_id}-99",)).fetchone()[0]
+
+    assert row == (
+        "899", "application/x-kobo-epub+zip", "New mark", 5, 1, content_id,
+        "device-user",
+    )
+    assert stale == 0
 
 
 def test_launcher_reuses_toc_row_and_strips_location_fragment(device):

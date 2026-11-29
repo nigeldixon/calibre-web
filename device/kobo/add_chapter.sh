@@ -350,7 +350,7 @@ function relative_target(s, opf) {
         s = substr(s, length(opf) + 2)
     return s
 }
-BEGIN { target = norm(ENVIRON["LOCAL_TARGET"]); bestscore = -1 }
+BEGIN { target = norm(ENVIRON["LOCAL_TARGET"]) }
 {
     line[NR] = $0
 }
@@ -358,97 +358,119 @@ END {
     count = int(NR / 10)
     if (count < 1) exit 1
 
-    preferred = 9
+    maxvol = 0
+    have_native = 0
     for (i = 1; i <= count; i++) {
         if (line[(i - 1) * 10 + 2] + 0 == 899) {
-            preferred = 899
-            break
-        }
-    }
-
-    maxvol = 0
-    for (i = 1; i <= count; i++) {
-        if (line[(i - 1) * 10 + 2] + 0 == preferred) {
+            have_native = 1
             vol = line[(i - 1) * 10 + 6] + 0
             if (vol > maxvol) maxvol = vol
         }
     }
     idx = maxvol + 1
 
-    bookmark = ""
+    # A TOC row for this target already exists: update it in place. Nickel keys
+    # TOC entries by ContentID, so inventing a different ID for the same path
+    # makes the new mark unopenable.
+    existing = ""
+    existingvol = -1
     for (i = 1; i <= count; i++) {
-        id = line[(i - 1) * 10 + 1]
-        if (line[(i - 1) * 10 + 2] + 0 == 9 && norm(id) == target) {
-            bookmark = id
+        offset = (i - 1) * 10
+        if (line[offset + 2] + 0 != 899) continue
+        if (norm(line[offset + 1]) != target) continue
+        vol = line[offset + 6] + 0
+        if (existing == "" || vol >= existingvol) {
+            existing = line[offset + 1]
+            existingvol = vol
+            existingmime = line[offset + 3]
+            existingdepth = line[offset + 7] + 0
+            existingbm = line[offset + 8]
+            existinguser = line[offset + 10]
+        }
+    }
+
+    # The content row keeps the canonical path for this chapter.
+    base = ""
+    for (i = 1; i <= count; i++) {
+        offset = (i - 1) * 10
+        if (line[offset + 2] + 0 == 9 && norm(line[offset + 1]) == target) {
+            base = line[offset + 1]
             break
         }
     }
 
+    # Clone a native TOC row when one exists. The plain content row has the
+    # wrong MimeType for a TOC entry, so never use it as the MIME source.
+    template = ""
+    template_score = -1
     for (i = 1; i <= count; i++) {
         offset = (i - 1) * 10
         id = line[offset + 1]
         type = line[offset + 2] + 0
-        nid = norm(id)
         score = 0
-        if (nid == target) score = 100
-        else if (target != "" && index(nid, target) > 0) score = 50
-        else if (nid != "" && index(target, nid) > 0) score = 40
-        if (type == 899) score += 20
-        if (score > bestscore && score > 0) {
-            bestscore = score
-            bestid = id
-            bestmime = line[offset + 3]
-            bestdepth = line[offset + 7] + 0
-            bestbm = line[offset + 8]
-            bestuser = line[offset + 10]
+        if (type == 899) score = 100
+        else if (id == base) score = 50
+        else score = 1
+        if (line[offset + 10] != "") score += 10
+        if (line[offset + 3] ~ /kobo-epub/) score += 5
+        if (score > template_score) {
+            template_score = score
+            template = id
+            tmime = line[offset + 3]
+            tdepth = line[offset + 7] + 0
+            tbm = line[offset + 8]
+            tuser = line[offset + 10]
         }
     }
+    if (template == "") exit 1
 
-    if (bestid == "") {
-        for (i = 1; i <= count; i++) {
-            offset = (i - 1) * 10
-            if (line[offset + 2] + 0 == preferred) {
-                bestid = line[offset + 1]
-                bestmime = line[offset + 3]
-                bestdepth = line[offset + 7] + 0
-                bestbm = line[offset + 8]
-                bestuser = line[offset + 10]
-                break
-            }
-        }
-    }
-    if (bestid == "") exit 1
-
-    kepub = (index(bestid, "!") > 0) ? 1 : 0
-    if (bestmime == "")
-        bestmime = kepub ? "application/x-kobo-epub+zip" : "application/epub+zip"
-    if (bestdepth < 1) bestdepth = 1
-
-    prefix = prefix_for(bestid)
+    prefix = prefix_for(existing)
+    if (prefix == "") prefix = prefix_for(template)
+    kepub = (prefix != "") ? 1 : 0
     opf = prefix
     gsub(/^[^!]*!/, "", opf)
     sub(/!$/, "", opf)
     target_path = relative_target(ENVIRON["LOCAL_TARGET"], opf)
-    target_id = target_path
-    gsub(/\//, "!", target_id)
+    if (target_path == "") target_path = target
 
-    if (prefix != "") {
-        bookmark = prefix target_id
-        new = bookmark "-" bestdepth
+    if (existing != "") {
+        new = existing
+        mime = existingmime
+        depth = existingdepth
+        bookmark = existingbm
+        if (bookmark == "" && base != "") bookmark = base
+        if (bookmark == "" && prefix != "") bookmark = prefix target_path
+        user = existinguser
     } else {
-        bookmark = bestbm
-        if (bookmark == "") bookmark = baseid(bestid)
-        new = baseid(bestid) "-" bestdepth
+        mime = tmime
+        depth = tdepth
+        user = tuser
+        if (kepub) {
+            # KEPUB ContentIDs keep path separators; only the trailing TOC
+            # depth is a separate suffix.
+            new = prefix target_path "-" depth
+            bookmark = prefix target_path
+            mime = "application/x-kobo-epub+zip"
+        } else {
+            bookmark = tbm
+            if (bookmark == "" && base != "") bookmark = base
+            if (bookmark == "") bookmark = baseid(template)
+            new = baseid(template) "-" depth
+        }
     }
 
+    if (depth < 1) depth = 1
+    if (mime == "")
+        mime = kepub ? "application/x-kobo-epub+zip" : "application/epub+zip"
+
     print new
-    print bestmime
+    print mime
     print idx
-    print bestdepth
+    print depth
     print bookmark
     print kepub
-    print bestid
-    print bestuser
+    print template
+    print user
     print target_path
 }') || return 1
 
