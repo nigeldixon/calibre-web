@@ -345,7 +345,13 @@ def test_kobo_chapter_form_saves_toc_entry(page: Page, live_server):
         expect(page.locator(".hint")).to_contain_text(
             "Marking the current reader location: chapter1.xhtml")
 
-        for row in page.locator(".toc-list li").all():
+        cover_box = page.locator(".cover").bounding_box()
+        meta_box = page.locator(".book-meta").bounding_box()
+        assert cover_box is not None and meta_box is not None
+        assert cover_box["x"] < meta_box["x"]
+        assert cover_box["y"] < meta_box["y"] + meta_box["height"]
+
+        for row in page.locator(".toc-table tr").all():
             label_box = row.locator(".toc-label").bounding_box()
             href_box = row.locator(".toc-href").bounding_box()
             assert label_box is not None and href_box is not None

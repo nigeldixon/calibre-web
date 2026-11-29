@@ -36,22 +36,28 @@
     }
     .content { padding: 16px 18px 20px; }
     .book-card {
-      display: flex;
-      gap: 14px;
+      width: 100%;
       margin: 0 0 16px;
+      border-collapse: collapse;
+      table-layout: fixed;
+    }
+    .book-card td {
       padding: 0;
+      vertical-align: top;
+    }
+    .cover-cell {
+      width: 106px;
+      padding-right: 14px !important;
     }
     .cover {
+      display: block;
       width: 92px;
       height: 136px;
-      flex: 0 0 92px;
-      object-fit: cover;
       background: #d7ecef;
       border: 2px solid #fff;
       border-radius: 4px;
       box-shadow: 0 2px 6px rgba(0, 77, 90, .18);
     }
-    .book-meta { flex: 1; min-width: 0; }
     .eyebrow {
       color: #007c86;
       font-size: 11px;
@@ -169,27 +175,23 @@
       font-size: 12px;
       text-align: center;
     }
-    .toc-list {
-      max-height: 280px;
-      overflow-y: auto;
-      margin: 0;
-      padding: 0;
+    .toc-table {
+      width: 100%;
       border: 1px solid #cfe3e6;
-      border-radius: 6px;
-      list-style: none;
+      border-collapse: collapse;
+      table-layout: fixed;
     }
-    .toc-list li {
-      display: flex;
-      align-items: baseline;
-      gap: 9px;
+    .toc-table td {
       padding: 8px 10px;
       border-bottom: 1px solid #e4eff1;
-      background: #fff;
+      vertical-align: middle;
     }
-    .toc-list li:nth-child(even) { background: #f7fbfc; }
-    .toc-list li:last-child { border-bottom: 0; }
+    .toc-table tr:nth-child(even) td { background: #f7fbfc; }
+    .toc-table tr:last-child td { border-bottom: 0; }
+    .toc-index-cell { width: 44px; }
     .toc-index {
-      flex: 0 0 24px;
+      display: block;
+      width: 24px;
       height: 24px;
       background: #e0f3f5;
       border-radius: 50%;
@@ -199,29 +201,16 @@
       line-height: 24px;
       text-align: center;
     }
-    .toc-body {
-      display: flex;
-      flex: 1;
-      min-width: 0;
-      gap: 8px;
-      align-items: baseline;
-    }
-    .toc-label {
-      flex: 1 1 auto;
+    .toc-label-cell { width: 45%; }
+    .toc-href-cell { width: 55%; }
+    .toc-label, .toc-href {
+      display: block;
       overflow: hidden;
-      color: #20343a;
-      font-weight: 600;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    .toc-href {
-      flex: 0 1 45%;
-      overflow: hidden;
-      color: #71878d;
-      font-size: 12px;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
+    .toc-label { color: #20343a; font-weight: 600; }
+    .toc-href { color: #71878d; font-size: 12px; }
     .toc-empty { margin: 0; padding: 12px; color: #71878d; font-size: 13px; }
   </style>
 </head>
@@ -229,35 +218,39 @@
   <div class="shell">
     <div class="header">Add chapter mark</div>
     <div class="content">
-      <div class="book-card">
-        {% if cover_url %}
-          <img class="cover" src="{{ cover_url }}" alt="Cover of {{ book_info.title or book_title }}">
-        {% endif %}
-        <div class="book-meta">
-          <div class="eyebrow">Updating book</div>
-          <div class="book-title">{{ book_info.title or book_title }}</div>
-          <div class="detail-list">
-            <div><b>Author</b> <span class="details-value">{{ book_info.authors or 'Unknown' }}</span></div>
-            {% if book_info.series %}
-              <div><b>Series</b> <span class="details-value">{{ book_info.series }}</span></div>
-            {% endif %}
-            {% if book_info.publisher %}
-              <div><b>Publisher</b> <span class="details-value">{{ book_info.publisher }}</span></div>
-            {% endif %}
-            {% if book_info.language %}
-              <div><b>Language</b> <span class="details-value">{{ book_info.language }}</span></div>
-            {% endif %}
-            <div><b>Formats</b>
-              {% for fmt in book_info.formats.split(', ') if fmt %}
-                <span class="pill">{{ fmt }}</span>
-              {% endfor %}
-            </div>
-          </div>
-          {% if book_info.uuid %}
-            <div class="uuid">Calibre UUID: {{ book_info.uuid }}</div>
+      <table class="book-card">
+        <tr>
+          {% if cover_url %}
+            <td class="cover-cell">
+              <img class="cover" src="{{ cover_url }}" alt="Cover of {{ book_info.title or book_title }}">
+            </td>
           {% endif %}
-        </div>
-      </div>
+          <td class="book-meta">
+            <div class="eyebrow">Updating book</div>
+            <div class="book-title">{{ book_info.title or book_title }}</div>
+            <div class="detail-list">
+              <div><b>Author</b> <span class="details-value">{{ book_info.authors or 'Unknown' }}</span></div>
+              {% if book_info.series %}
+                <div><b>Series</b> <span class="details-value">{{ book_info.series }}</span></div>
+              {% endif %}
+              {% if book_info.publisher %}
+                <div><b>Publisher</b> <span class="details-value">{{ book_info.publisher }}</span></div>
+              {% endif %}
+              {% if book_info.language %}
+                <div><b>Language</b> <span class="details-value">{{ book_info.language }}</span></div>
+              {% endif %}
+              <div><b>Formats</b>
+                {% for fmt in book_info.formats.split(', ') if fmt %}
+                  <span class="pill">{{ fmt }}</span>
+                {% endfor %}
+              </div>
+            </div>
+            {% if book_info.uuid %}
+              <div class="uuid">Calibre UUID: {{ book_info.uuid }}</div>
+            {% endif %}
+          </td>
+        </tr>
+      </table>
 
       {% if error %}
         <div class="error">{{ error }}</div>
@@ -294,17 +287,15 @@
       <section class="toc-section">
         <h2 class="toc-heading">Existing chapters <span class="count">{{ toc_entries|length }}</span></h2>
         {% if toc_entries %}
-          <ol class="toc-list">
+          <table class="toc-table">
             {% for entry in toc_entries %}
-              <li>
-                <span class="toc-index">{{ loop.index }}</span>
-                <span class="toc-body">
-                  <span class="toc-label">{{ entry.label }}</span>
-                  <span class="toc-href">{{ entry.href }}</span>
-                </span>
-              </li>
+              <tr>
+                <td class="toc-index-cell"><span class="toc-index">{{ loop.index }}</span></td>
+                <td class="toc-label-cell"><span class="toc-label">{{ entry.label }}</span></td>
+                <td class="toc-href-cell"><span class="toc-href">{{ entry.href }}</span></td>
+              </tr>
             {% endfor %}
-          </ol>
+          </table>
         {% else %}
           <p class="toc-empty">No table-of-contents entries were found in this book.</p>
         {% endif %}
