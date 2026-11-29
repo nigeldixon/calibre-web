@@ -290,11 +290,13 @@ poll_chapter_result() {
     return 1
 }
 
-# Add a TOC row to the device database. The new row is cloned from an existing
-# chapter so Nickel gets the same native fields (MimeType, ___UserID,
-# IsDownloaded, etc.) it would have imported from the rewritten book. The
-# downloaded book file is deliberately untouched; the next sync converges with
-# this additive local row.
+# Add a TOC row to the device database. The row is cloned from the native
+# chapter row so Nickel gets the same fields (MimeType, ___UserID,
+# IsDownloaded, etc.) it would have imported from the rewritten book. When the
+# target already has a TOC row, update that row instead of inventing a new
+# ContentID: Nickel keys imported TOC entries by path, and an invented ID is a
+# common cause of "document could not be opened". The downloaded book file is
+# deliberately untouched; the next sync converges with this local row.
 insert_local_chapter() {
     book_uuid=$1
     book_title=$2
@@ -304,9 +306,15 @@ insert_local_chapter() {
     uuid_sql=$(sql_quote "$book_uuid")
     title_sql=$(sql_quote "$book_title")
     name_sql=$(sql_quote "$chapter_name")
-    location_sql=$(sql_quote "$chapter_location")
 
-    chapter_query="SELECT COALESCE(ContentID,'') || char(10) || COALESCE(CAST(ContentType AS TEXT),'') || char(10) || COALESCE(MimeType,'') || char(10) || COALESCE(BookID,'') || char(10) || COALESCE(BookTitle,'') || char(10) || COALESCE(CAST(VolumeIndex AS TEXT),'0') || char(10) || COALESCE(CAST(Depth AS TEXT),'0') || char(10) || COALESCE(ChapterIDBookmarked,'') || char(10) || COALESCE(adobe_location,'') FROM content WHERE ContentID LIKE '$uuid_sql%' ORDER BY CAST(VolumeIndex AS INTEGER), ContentID;"
+    # Older launcher versions left rows with an empty ___UserID. Nickel can
+    # fail to open documents through those rows, so discard them for this book.
+    cleanup_sql="BEGIN;
+DELETE FROM content WHERE ContentID LIKE '$uuid_sql!%' AND ContentType = 899 AND COALESCE(___UserID, '') = '';
+COMMIT;"
+    execute_sql_write "$cleanup_sql" 2>>"$LOG" || return 1
+
+    chapter_query="SELECT COALESCE(ContentID,'') || char(10) || COALESCE(CAST(ContentType AS TEXT),'') || char(10) || COALESCE(MimeType,'') || char(10) || COALESCE(BookID,'') || char(10) || COALESCE(BookTitle,'') || char(10) || COALESCE(CAST(VolumeIndex AS TEXT),'0') || char(10) || COALESCE(CAST(Depth AS TEXT),'0') || char(10) || COALESCE(ChapterIDBookmarked,'') || char(10) || COALESCE(adobe_location,'') || char(10) || COALESCE(___UserID,'') FROM content WHERE ContentID LIKE '$uuid_sql%' ORDER BY CAST(VolumeIndex AS INTEGER), ContentID;"
     rows=$(execute_sql "$chapter_query" 2>>"$LOG") || return 1
     [ -n "$rows" ] || return 1
 
@@ -326,27 +334,33 @@ function baseid(s) {
     sub(/-[0-9]+$/, "", s)
     return s
 }
-function newid(id, idx, out) {
-    if (match(id, /#\([0-9]+\)/)) {
-        out = substr(id, 1, RSTART - 1) "#(" idx ")" substr(id, RSTART + RLENGTH)
-    } else if (match(id, /-[0-9]+$/)) {
-        out = substr(id, 1, RSTART - 1) "-" idx
-    } else {
-        out = id "-" idx
-    }
-    return out
+function prefix_for(id, p1, rest, p2) {
+    p1 = index(id, "!")
+    if (p1 == 0) return ""
+    rest = substr(id, p1 + 1)
+    p2 = index(rest, "!")
+    if (p2 == 0) return ""
+    return substr(id, 1, p1 + p2)
+}
+function relative_target(s, opf) {
+    sub(/#.*$/, "", s)
+    sub(/^file:\/\//, "", s)
+    gsub(/\\/, "/", s)
+    if (opf != "" && index(s, opf "/") == 1)
+        s = substr(s, length(opf) + 2)
+    return s
 }
 BEGIN { target = norm(ENVIRON["LOCAL_TARGET"]); bestscore = -1 }
 {
     line[NR] = $0
 }
 END {
-    count = int(NR / 9)
+    count = int(NR / 10)
     if (count < 1) exit 1
 
     preferred = 9
     for (i = 1; i <= count; i++) {
-        if (line[(i - 1) * 9 + 2] + 0 == 899) {
+        if (line[(i - 1) * 10 + 2] + 0 == 899) {
             preferred = 899
             break
         }
@@ -354,8 +368,8 @@ END {
 
     maxvol = 0
     for (i = 1; i <= count; i++) {
-        if (line[(i - 1) * 9 + 2] + 0 == preferred) {
-            vol = line[(i - 1) * 9 + 6] + 0
+        if (line[(i - 1) * 10 + 2] + 0 == preferred) {
+            vol = line[(i - 1) * 10 + 6] + 0
             if (vol > maxvol) maxvol = vol
         }
     }
@@ -363,15 +377,15 @@ END {
 
     bookmark = ""
     for (i = 1; i <= count; i++) {
-        id = line[(i - 1) * 9 + 1]
-        if (line[(i - 1) * 9 + 2] + 0 == 9 && norm(id) == target) {
+        id = line[(i - 1) * 10 + 1]
+        if (line[(i - 1) * 10 + 2] + 0 == 9 && norm(id) == target) {
             bookmark = id
             break
         }
     }
 
     for (i = 1; i <= count; i++) {
-        offset = (i - 1) * 9
+        offset = (i - 1) * 10
         id = line[offset + 1]
         type = line[offset + 2] + 0
         nid = norm(id)
@@ -386,44 +400,45 @@ END {
             bestmime = line[offset + 3]
             bestdepth = line[offset + 7] + 0
             bestbm = line[offset + 8]
+            bestuser = line[offset + 10]
         }
     }
 
     if (bestid == "") {
         for (i = 1; i <= count; i++) {
-            offset = (i - 1) * 9
+            offset = (i - 1) * 10
             if (line[offset + 2] + 0 == preferred) {
                 bestid = line[offset + 1]
                 bestmime = line[offset + 3]
                 bestdepth = line[offset + 7] + 0
                 bestbm = line[offset + 8]
+                bestuser = line[offset + 10]
                 break
             }
         }
     }
     if (bestid == "") exit 1
 
-    if (bestbm != "") bookmark = bestbm
-    else if (bookmark == "") bookmark = baseid(bestid)
-
     kepub = (index(bestid, "!") > 0) ? 1 : 0
     if (bestmime == "")
         bestmime = kepub ? "application/x-kobo-epub+zip" : "application/epub+zip"
     if (bestdepth < 1) bestdepth = 1
 
-    if (norm(bestid) == target || (target != "" && index(norm(bestid), target) > 0)) {
-        new = newid(bestid, idx)
-    } else if (kepub) {
-        bang1 = index(bestid, "!")
-        rest = substr(bestid, bang1 + 1)
-        bang2 = index(rest, "!")
-        prefix = substr(bestid, 1, bang1 + bang2)
-        new = prefix ENVIRON["LOCAL_TARGET"]
-    } else if (match(bestid, /#\([0-9]+\)/)) {
-        prefix = substr(bestid, 1, RSTART - 1)
-        new = prefix "#(" idx ")" ENVIRON["LOCAL_TARGET"]
+    prefix = prefix_for(bestid)
+    opf = prefix
+    gsub(/^[^!]*!/, "", opf)
+    sub(/!$/, "", opf)
+    target_path = relative_target(ENVIRON["LOCAL_TARGET"], opf)
+    target_id = target_path
+    gsub(/\//, "!", target_id)
+
+    if (prefix != "") {
+        bookmark = prefix target_id
+        new = bookmark "-" bestdepth
     } else {
-        new = baseid(bestid) "-" idx
+        bookmark = bestbm
+        if (bookmark == "") bookmark = baseid(bestid)
+        new = baseid(bestid) "-" bestdepth
     }
 
     print new
@@ -433,6 +448,8 @@ END {
     print bookmark
     print kepub
     print bestid
+    print bestuser
+    print target_path
 }') || return 1
 
     new_id=$(printf '%s\n' "$match" | sed -n '1p')
@@ -442,26 +459,38 @@ END {
     bookmark=$(printf '%s\n' "$match" | sed -n '5p')
     kepub=$(printf '%s\n' "$match" | sed -n '6p')
     template_id=$(printf '%s\n' "$match" | sed -n '7p')
+    user=$(printf '%s\n' "$match" | sed -n '8p')
+    target_path=$(printf '%s\n' "$match" | sed -n '9p')
     [ -n "$new_id" ] || return 1
     case "$index_value" in ''|*[!0-9]*) index_value=1 ;; esac
     case "$depth" in ''|*[!0-9]*) depth=1 ;; esac
 
+    if [ -z "$user" ]; then
+        user=$(execute_sql "SELECT COALESCE(___UserID,'') FROM content WHERE ContentID = '$uuid_sql' AND ContentType = 6 LIMIT 1;" 2>>"$LOG") || return 1
+    fi
     template_sql=$(sql_quote "$template_id")
     [ -n "$template_id" ] || return 1
     new_id_sql=$(sql_quote "$new_id")
     mime_sql=$(sql_quote "$mime")
     bookmark_sql=$(sql_quote "$bookmark")
+    user_sql=$(sql_quote "$user")
+    target_sql=$(sql_quote "$target_path")
     if [ "$kepub" = "1" ]; then
         adobe_sql=NULL
     else
-        adobe_sql="'$location_sql'"
+        adobe_sql="'$target_sql'"
     fi
 
+    # Nickel reuses the native TOC row when a duplicate mark points at the
+    # same chapter. Do the same here instead of creating a second row whose
+    # ContentID Nickel cannot resolve. The UPDATE preserves any reading state
+    # already on that row; the INSERT only runs when there is no such row.
     insert_sql="BEGIN;
 DROP TABLE IF EXISTS temp.cw_chapter_template;
 CREATE TEMP TABLE cw_chapter_template AS SELECT * FROM content WHERE ContentID = '$template_sql';
-UPDATE cw_chapter_template SET ContentID = '$new_id_sql', ContentType = 899, MimeType = '$mime_sql', BookID = '$uuid_sql', BookTitle = '$title_sql', Title = '$name_sql', adobe_location = $adobe_sql, VolumeIndex = $index_value, Depth = $depth, ChapterIDBookmarked = NULLIF('$bookmark_sql','');
-INSERT INTO content SELECT * FROM cw_chapter_template;
+UPDATE cw_chapter_template SET ContentID = '$new_id_sql', ContentType = 899, MimeType = '$mime_sql', BookID = '$uuid_sql', BookTitle = '$title_sql', Title = '$name_sql', adobe_location = $adobe_sql, VolumeIndex = $index_value, Depth = $depth, ChapterIDBookmarked = NULLIF('$bookmark_sql',''), ___UserID = '$user_sql', DateModified = NULL;
+UPDATE content SET ContentType = 899, MimeType = '$mime_sql', BookID = '$uuid_sql', BookTitle = '$title_sql', Title = '$name_sql', adobe_location = $adobe_sql, VolumeIndex = $index_value, Depth = $depth, ChapterIDBookmarked = NULLIF('$bookmark_sql',''), ___UserID = '$user_sql', DateModified = NULL WHERE ContentID = '$new_id_sql';
+INSERT INTO content SELECT * FROM cw_chapter_template WHERE NOT EXISTS (SELECT 1 FROM content WHERE ContentID = '$new_id_sql');
 DROP TABLE cw_chapter_template;
 COMMIT;"
     execute_sql_write "$insert_sql" 2>>"$LOG"

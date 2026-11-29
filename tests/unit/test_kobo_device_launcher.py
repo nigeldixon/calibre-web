@@ -685,10 +685,10 @@ def kepub_sqlite_rows():
         [
             f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml-0", "899",
             "application/x-kobo-epub+zip", DEFAULT_UUID, "Dracula",
-            "0", "1", "", "",
+            "0", "1", "", "", "device-user",
             f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml", "9",
             "application/xhtml+xml", DEFAULT_UUID, "Dracula",
-            "0", "1", "", "chapter1.xhtml",
+            "0", "1", "", "chapter1.xhtml", "device-user",
         ]
     )
 
@@ -720,7 +720,8 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
                 ___PercentRead INTEGER,
                 Depth INTEGER,
                 ChapterIDBookmarked TEXT,
-                NumShortcovers INTEGER
+                NumShortcovers INTEGER,
+                DateModified TEXT
             )
             """
         )
@@ -766,7 +767,8 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
     assert "NULLIF('" + DEFAULT_UUID + "!OEBPS!chapter1.xhtml','')" in sql
     assert ("CREATE TEMP TABLE cw_chapter_template AS SELECT * FROM content"
             in sql)
-    assert "INSERT INTO content SELECT * FROM cw_chapter_template;" in sql
+    assert ("INSERT INTO content SELECT * FROM cw_chapter_template WHERE NOT EXISTS"
+            in sql)
     assert "NumShortcovers" not in sql
     assert "ContentType = 6" not in sql
 
@@ -788,6 +790,106 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
     assert book_row == (
         2, "OEBPS/chapter1.xhtml#kobo.1.1",
     )
+
+
+def test_launcher_reuses_toc_row_and_strips_location_fragment(device):
+    device.db.write_bytes(b"")
+    target_id = f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml-1"
+    target_base = f"{DEFAULT_UUID}!OEBPS!chapter1.xhtml"
+    with sqlite3.connect(device.db) as connection:
+        connection.execute(
+            """
+            CREATE TABLE content (
+                ContentID TEXT PRIMARY KEY,
+                ContentType TEXT,
+                MimeType TEXT,
+                BookID TEXT,
+                BookTitle TEXT,
+                Title TEXT,
+                Attribution TEXT,
+                adobe_location TEXT,
+                IsEncrypted BOOL,
+                FirstTimeReading BOOL,
+                ParagraphBookmarked INTEGER,
+                BookmarkWordOffset INTEGER,
+                VolumeIndex INTEGER,
+                ___NumPages INTEGER,
+                ReadStatus INTEGER,
+                ___UserID TEXT NOT NULL,
+                ___FileOffset INTEGER,
+                ___FileSize INTEGER,
+                ___PercentRead INTEGER,
+                Depth INTEGER,
+                ChapterIDBookmarked TEXT,
+                NumShortcovers INTEGER,
+                DateModified TEXT
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO content (ContentID, ContentType, ___UserID, "
+            "NumShortcovers, ChapterIDBookmarked) "
+            "VALUES (?, '6', 'device-user', 2, ?)",
+            (DEFAULT_UUID, "OEBPS/chapter1.xhtml#kobo.1.1"))
+        connection.execute(
+            "INSERT INTO content (ContentID, ContentType, MimeType, ___UserID, "
+            "Title, VolumeIndex, Depth, ChapterIDBookmarked, ___PercentRead) "
+            "VALUES (?, '899', 'application/x-kobo-epub+zip', 'device-user', "
+            "'Old mark', 0, 1, ?, 42)",
+            (target_id, target_base))
+        connection.execute(
+            "INSERT INTO content (ContentID, ContentType, MimeType, ___UserID, "
+            "VolumeIndex) VALUES (?, '9', 'application/xhtml+xml', "
+            "'device-user', 0)",
+            (target_base,))
+        connection.execute(
+            "INSERT INTO content (ContentID, ContentType, MimeType, ___UserID, "
+            "Title, VolumeIndex, Depth, ChapterIDBookmarked, DateModified) "
+            "VALUES (?, '899', 'application/x-kobo-epub+zip', '', 'Stale mark', "
+            "99, 1, ?, '0000-00-00T00:00:00.000')",
+            (f"{DEFAULT_UUID}!OEBPS!chapter9.xhtml-99",
+             f"{DEFAULT_UUID}!OEBPS!chapter9.xhtml"))
+
+    device.env["KOBO_SQLITE_CHAPTER_ROWS"] = "\n".join([
+        target_id, "899", "application/x-kobo-epub+zip", DEFAULT_UUID,
+        "Dracula", "0", "1", target_base, "", "device-user",
+        target_base, "9", "application/xhtml+xml", DEFAULT_UUID,
+        "Dracula", "0", "1", "", "chapter1.xhtml", "device-user",
+    ])
+    device.env["KOBO_RESULT_ATTEMPTS"] = "2"
+    device.env["KOBO_RESULT_INTERVAL"] = "0"
+    device.env["KOBO_RESULT_RESPONSE"] = (
+        "saved=1\nname=Fresh mark\n"
+        "location=OEBPS/chapter1.xhtml#kobo.1.1")
+
+    result = run_launcher(device)
+
+    assert result.returncode == 0, result.stderr
+    calls = sqlite_calls(device)
+    cleanup = [call for call in calls
+               if any("DELETE FROM content" in line for line in call)]
+    writes = [call for call in calls
+              if any("UPDATE content SET" in line for line in call)]
+    assert cleanup
+    assert writes
+    sql = "\n".join(writes[-1][1:])
+    assert f"WHERE ContentID = '{target_id}'" in sql
+    assert "#" not in sql
+    assert "chapter9.xhtml-99" not in sql
+
+    with sqlite3.connect(device.db) as connection:
+        connection.executescript("\n".join(cleanup[0][1:]))
+        connection.executescript(sql)
+        row = connection.execute(
+            "SELECT Title, VolumeIndex, ChapterIDBookmarked, ___PercentRead, "
+            "___UserID, DateModified FROM content WHERE ContentID = ?",
+            (target_id,)).fetchone()
+        stale = connection.execute(
+            "SELECT COUNT(*) FROM content WHERE ContentID LIKE ?",
+            (f"{DEFAULT_UUID}!OEBPS!chapter9%",)).fetchone()[0]
+
+    assert row == ("Fresh mark", 1, target_base, 42, "device-user", None)
+    assert stale == 0
 
 
 def test_launcher_does_not_write_database_when_save_incomplete(device):
