@@ -21,6 +21,7 @@ assert.deepStrictEqual(
 );
 assert.strictEqual(m.ISSUES_LABEL, C.labels.issues);
 assert.strictEqual(m.CHANGED_LABEL, C.labels.changed);
+assert.strictEqual(m.SUPPRESSED_LABEL, C.labels.suppressed);
 assert.strictEqual(m.ERRORS_LABEL, C.labels.errors);
 assert.strictEqual(m.WARNINGS_LABEL, C.labels.warnings);
 assert.strictEqual(m.ANALYZE_LABEL, C.labels.analyze);

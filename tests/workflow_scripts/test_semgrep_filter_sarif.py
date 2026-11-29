@@ -22,6 +22,12 @@ def result(uri, level="warning"):
     }
 
 
+def suppressed_result(uri, level="warning"):
+    finding = result(uri, level)
+    finding["suppressions"] = [{"kind": "inSource"}]
+    return finding
+
+
 def prepare(tmp_path, sarif_text, exit_code="0"):
     results = tmp_path / "semgrep-results"
     results.mkdir(exist_ok=True)
@@ -216,6 +222,29 @@ def test_warning_without_descriptor_and_note_findings_are_counted(
     assert scope["warning_detail"] == {"warning": 1}
     assert scope["findings"]["note"] == 2
     assert scope["scan_ok"] is True
+
+
+def test_suppressed_findings_are_removed_and_counted(tmp_path, run_quality_script, write_json):
+    results = prepare(tmp_path, "")
+    write_json(
+        results / "semgrep.raw.sarif",
+        make_sarif(results=[
+            result("cps/a.py"),
+            suppressed_result("cps/b.py"),
+            dict(result("cps/c.py"), suppressions=[]),
+        ]),
+    )
+
+    proc = run_quality_script("semgrep_filter_sarif.py", tmp_path)
+
+    assert proc.returncode == 0
+    scope = scope_of(results)
+    assert scope["total_all"] == 2
+    assert scope["suppressed"] == 1
+    assert scope["findings"]["total"] == 2
+    kept = filtered_of(results)["runs"][0]["results"]
+    uris = [r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] for r in kept]
+    assert uris == ["cps/a.py", "cps/c.py"]
 
 
 def test_uri_and_changed_set_helpers(load_quality_script, tmp_path):

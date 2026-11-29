@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Add chapter mark</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: linear-gradient(155deg, #e7f7f8 0%, #f5f2ff 52%, #fff5eb 100%);
+      color: #20343a;
+      font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+      font-size: 16px;
+      line-height: 1.45;
+    }
+    body { padding: 12px; }
+    .shell {
+      max-width: 680px;
+      margin: 0 auto;
+      background: #fff;
+      border: 1px solid #a9d2d8;
+      border-radius: 10px;
+      overflow: hidden;
+      box-shadow: 0 3px 12px rgba(0, 77, 90, .14);
+    }
+    .header {
+      padding: 14px 18px;
+      background: linear-gradient(120deg, #006d77, #0081a7);
+      border-bottom: 4px solid #ffb703;
+      color: #fff;
+      font-weight: 700;
+      font-size: 19px;
+      letter-spacing: .2px;
+    }
+    .content { padding: 16px 18px 20px; }
+    .book-card {
+      width: 100%;
+      margin: 0 0 16px;
+      border-collapse: collapse;
+      table-layout: fixed;
+    }
+    .book-card td {
+      padding: 0;
+      vertical-align: top;
+    }
+    .cover-cell {
+      width: 106px;
+      padding-right: 14px !important;
+    }
+    .cover {
+      display: block;
+      width: 92px;
+      height: 136px;
+      background: #d7ecef;
+      border: 2px solid #fff;
+      border-radius: 4px;
+      box-shadow: 0 2px 6px rgba(0, 77, 90, .18);
+    }
+    .eyebrow {
+      color: #007c86;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 1px;
+      text-transform: uppercase;
+    }
+    .book-title {
+      margin: 2px 0 6px;
+      color: #064e58;
+      font-size: 19px;
+      font-weight: 700;
+      overflow-wrap: break-word;
+    }
+    .detail-list { margin: 0; font-size: 13px; color: #3f5960; }
+    .detail-list div { margin: 3px 0; }
+    .detail-list b { color: #006d77; }
+    .details-value { overflow-wrap: break-word; }
+    .pill {
+      display: inline-block;
+      margin: 1px 3px 1px 0;
+      padding: 1px 8px;
+      background: #ffe8a3;
+      border-radius: 999px;
+      color: #5c4400;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .uuid { margin-top: 5px; color: #71878d; font-size: 11px; word-break: break-all; }
+    label {
+      display: block;
+      margin: 14px 0 5px;
+      font-weight: 700;
+      color: #005f6b;
+    }
+    input[type="text"] {
+      width: 100%;
+      min-height: 44px;
+      padding: 9px 10px;
+      border: 1px solid #8ab9c1;
+      border-radius: 6px;
+      background: #fbffff;
+      color: #17343a;
+      font: inherit;
+      -webkit-appearance: none;
+      appearance: none;
+    }
+    input[type="text"]:focus {
+      outline: 2px solid #00a6a6;
+      outline-offset: 1px;
+      border-color: #007c86;
+    }
+    .hint { margin: 5px 0 0; color: #5a737a; font-size: 13px; }
+    .error, .warning {
+      margin: 0 0 14px;
+      padding: 10px 12px;
+      border-radius: 5px;
+      font-size: 14px;
+    }
+    .error {
+      background: #ffe7e7;
+      border: 1px solid #e3a0a0;
+      border-left: 4px solid #d1495b;
+      color: #7a1f2b;
+    }
+    .warning {
+      background: #fff4d6;
+      border: 1px solid #e8c37a;
+      border-left: 4px solid #f4a261;
+      color: #6a3d0b;
+    }
+    .actions {
+      margin-top: 20px;
+      padding-top: 14px;
+      border-top: 1px solid #cfe3e6;
+      text-align: right;
+    }
+    button {
+      min-width: 150px;
+      min-height: 46px;
+      padding: 10px 20px;
+      border: 1px solid #00545c;
+      border-radius: 6px;
+      background: linear-gradient(#0081a7, #006d77);
+      color: #fff;
+      font: inherit;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 2px 4px rgba(0, 84, 92, .22);
+    }
+    button:active { background: #00545c; }
+    .note {
+      margin: 14px 0 0;
+      padding: 9px 11px;
+      background: #eef7ff;
+      border-left: 4px solid #457b9d;
+      border-radius: 4px;
+      color: #3d5b68;
+      font-size: 13px;
+    }
+    .toc-section { margin-top: 20px; padding-top: 14px; border-top: 1px solid #cfe3e6; }
+    .toc-heading {
+      margin: 0 0 8px;
+      color: #006d77;
+      font-size: 15px;
+      font-weight: 700;
+    }
+    .count {
+      display: inline-block;
+      min-width: 24px;
+      padding: 1px 7px;
+      background: #00a6a6;
+      border-radius: 999px;
+      color: #fff;
+      font-size: 12px;
+      text-align: center;
+    }
+    .toc-table {
+      width: 100%;
+      border: 1px solid #cfe3e6;
+      border-collapse: collapse;
+      table-layout: fixed;
+    }
+    .toc-table td {
+      padding: 8px 10px;
+      border-bottom: 1px solid #e4eff1;
+      vertical-align: middle;
+    }
+    .toc-table tr:nth-child(even) td { background: #f7fbfc; }
+    .toc-table tr:last-child td { border-bottom: 0; }
+    .toc-index-cell { width: 44px; }
+    .toc-index {
+      display: block;
+      width: 24px;
+      height: 24px;
+      background: #e0f3f5;
+      border-radius: 50%;
+      color: #006d77;
+      font-size: 12px;
+      font-weight: 700;
+      line-height: 24px;
+      text-align: center;
+    }
+    .toc-label-cell { width: 45%; }
+    .toc-href-cell { width: 55%; }
+    .toc-label, .toc-href {
+      display: block;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .toc-label { color: #20343a; font-weight: 600; }
+    .toc-href { color: #71878d; font-size: 12px; }
+    .toc-empty { margin: 0; padding: 12px; color: #71878d; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="header">Add chapter mark</div>
+    <div class="content">
+      <table class="book-card">
+        <tr>
+          {% if cover_url %}
+            <td class="cover-cell">
+              <img class="cover" src="{{ cover_url }}" alt="Cover of {{ book_info.title or book_title }}">
+            </td>
+          {% endif %}
+          <td class="book-meta">
+            <div class="eyebrow">Updating book</div>
+            <div class="book-title">{{ book_info.title or book_title }}</div>
+            <div class="detail-list">
+              <div><b>Author</b> <span class="details-value">{{ book_info.authors or 'Unknown' }}</span></div>
+              {% if book_info.series %}
+                <div><b>Series</b> <span class="details-value">{{ book_info.series }}</span></div>
+              {% endif %}
+              {% if book_info.publisher %}
+                <div><b>Publisher</b> <span class="details-value">{{ book_info.publisher }}</span></div>
+              {% endif %}
+              {% if book_info.language %}
+                <div><b>Language</b> <span class="details-value">{{ book_info.language }}</span></div>
+              {% endif %}
+              <div><b>Formats</b>
+                {% for fmt in book_info.formats.split(', ') if fmt %}
+                  <span class="pill">{{ fmt }}</span>
+                {% endfor %}
+              </div>
+            </div>
+            {% if book_info.uuid %}
+              <div class="uuid">Calibre UUID: {{ book_info.uuid }}</div>
+            {% endif %}
+          </td>
+        </tr>
+      </table>
+
+      {% if error %}
+        <div class="error">{{ error }}</div>
+      {% endif %}
+      {% if duplicate_warning %}
+        <div class="warning">{{ duplicate_warning }}</div>
+      {% endif %}
+
+      <form method="post" action="{{ form_action }}">
+        <input type="hidden" name="csrf_token" value="{{ form_security.csrf_token }}">
+        <input type="hidden" name="location" value="{{ custom_location or selected_location }}">
+        <input type="hidden" name="initial_location" value="{{ initial_location }}">
+        <input type="hidden" name="initial_location_custom" value="{{ initial_custom_location }}">
+        {% if client %}
+          <input type="hidden" name="client" value="{{ client }}">
+        {% endif %}
+
+        <label for="name">Chapter name</label>
+        <input id="name" name="name" type="text" maxlength="200"
+               value="{{ name }}" placeholder="e.g. Page 12" required>
+        {% if custom_location or selected_location %}
+          <p class="hint">Marking the current reader location: {{ custom_location or selected_location }}</p>
+        {% else %}
+          <p class="hint">Open this form from the reader menu to capture the current location.</p>
+        {% endif %}
+
+        <div class="actions">
+          <button type="submit">Save chapter</button>
+        </div>
+      </form>
+
+      <p class="note">This adds a table-of-contents entry only. The reader's chapter list updates immediately; the header and book file catch up on reopen/sync.</p>
+
+      <section class="toc-section">
+        <h2 class="toc-heading">Existing chapters <span class="count">{{ toc_entries|length }}</span></h2>
+        {% if toc_entries %}
+          <table class="toc-table">
+            {% for entry in toc_entries %}
+              <tr>
+                <td class="toc-index-cell"><span class="toc-index">{{ loop.index }}</span></td>
+                <td class="toc-label-cell"><span class="toc-label">{{ entry.label }}</span></td>
+                <td class="toc-href-cell"><span class="toc-href">{{ entry.href }}</span></td>
+              </tr>
+            {% endfor %}
+          </table>
+        {% else %}
+          <p class="toc-empty">No table-of-contents entries were found in this book.</p>
+        {% endif %}
+      </section>
+    </div>
+  </div>
+</body>
+</html>

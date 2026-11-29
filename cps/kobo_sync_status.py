@@ -37,6 +37,54 @@ def add_synced_books(book_id):
         ub.session_commit()
 
 
+# Track the gap between the two Kobo entitlement messages needed to replace a
+# downloaded file: Preview clears it, then the next sync sends Full to fetch it.
+def _filter_device(query, model, device_key):
+    if device_key is None:
+        return query
+    column = getattr(model, "device_id", None)
+    if column is None:
+        return query
+    return query.filter(column == device_key)
+
+
+def pending_redownload_ids(device_key=None):
+    session = getattr(ub, "session", None)
+    model = getattr(ub, "KoboPendingRedownload", None)
+    if session is None or model is None:
+        return set()
+    query = session.query(model).filter(model.user_id == current_user.id)
+    return {row.book_id for row in _filter_device(query, model, device_key)}
+
+
+def mark_pending_redownload(book_id, device_key=None):
+    model = getattr(ub, "KoboPendingRedownload", None)
+    if getattr(ub, "session", None) is None or model is None:
+        return
+    device_key = device_key or ''
+    if book_id in pending_redownload_ids(device_key):
+        return
+    pending = model()
+    pending.user_id = current_user.id
+    pending.book_id = book_id
+    pending.device_id = device_key
+    ub.session.add(pending)
+    ub.session_commit()
+
+
+def consume_pending_redownload(book_id, device_key=None):
+    session = getattr(ub, "session", None)
+    model = getattr(ub, "KoboPendingRedownload", None)
+    if session is None or model is None:
+        return
+    query = session.query(model)\
+        .filter(model.book_id == book_id)\
+        .filter(model.user_id == current_user.id)
+    query = _filter_device(query, model, device_key)
+    query.delete()
+    ub.session_commit()
+
+
 # Select all entries of current book in kobo_synced_books table, which are from current user and delete them
 def remove_synced_book(book_id, all=False, session=None):
     if not all:

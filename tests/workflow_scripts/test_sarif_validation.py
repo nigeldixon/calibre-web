@@ -68,6 +68,17 @@ def test_valid_location(tmp_path, load_quality_script):
     assert valid({"physicalLocation": {"artifactLocation": {"uri": 1}}}) is False
 
 
+def test_is_suppressed(tmp_path, load_quality_script):
+    suppressed = validation(tmp_path, load_quality_script)["is_suppressed"]
+
+    assert suppressed({}) is False
+    assert suppressed("bad") is False
+    assert suppressed({"suppressions": None}) is False
+    assert suppressed({"suppressions": []}) is False
+    assert suppressed({"suppressions": {"kind": "inSource"}}) is False
+    assert suppressed({"suppressions": [{"kind": "inSource"}]}) is True
+
+
 def test_valid_result_shape(tmp_path, load_quality_script):
     valid = validation(tmp_path, load_quality_script)["valid_result_shape"]
 

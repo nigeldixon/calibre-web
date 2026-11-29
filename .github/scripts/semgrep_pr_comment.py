@@ -4,7 +4,7 @@ import os
 
 from diff_scope import collect_diff_ranges, result_intersects_changed_lines
 from report_constants import load_constants
-from sarif_validation import valid_run_shape
+from sarif_validation import is_suppressed, valid_run_shape
 
 C = load_constants()
 marker = C['markers']['semgrep']
@@ -42,6 +42,8 @@ def count_findings(sarif):
     totals = {'results': 0, 'error': 0, 'warning': 0, 'note': 0}
     for run in (sarif or {}).get('runs', []) or []:
         for r in run.get('results', []) or []:
+            if is_suppressed(r):
+                continue
             totals['results'] += 1
             level = (r.get('level') or 'warning').lower()
             if level == 'error':
@@ -51,6 +53,15 @@ def count_findings(sarif):
             else:
                 totals['warning'] += 1
     return totals
+
+
+def suppression_count(sarif):
+    return sum(
+        1
+        for run in (sarif or {}).get('runs', []) or []
+        for r in run.get('results', []) or []
+        if is_suppressed(r)
+    )
 
 
 def count_notifications(sarif):
@@ -112,6 +123,7 @@ if changed_files_file:
             'reason': 'invalid_sarif' if raw_exists else 'no_sarif',
             'changed_count': len(changed) if changed is not None else 0,
             'scan_ok': False, 'scan_exit': read_scan_exit(), 'total_all': 0,
+            'suppressed': 0,
             'warnings': 0, 'warning_detail': {}, 'exec_errors': 0,
         }
     else:
@@ -124,13 +136,19 @@ if changed_files_file:
         scope_reason = 'full_scan'
         if changed is not None:
             scope_reason = 'pr_changed_lines' if changed_ranges is not None else 'pr_changed_files'
-        total_all = sum(len(run.get('results', []) or []) for run in raw.get('runs', []) or [])
+        suppressed = suppression_count(raw)
+        total_all = sum(
+            1
+            for run in raw.get('runs', []) or []
+            for r in (run.get('results') or [])
+            if not is_suppressed(r)
+        )
         runs = []
         for run in raw.get('runs', []) or []:
             filtered = dict(run)
             filtered['results'] = [
                 r for r in (run.get('results') or [])
-                if result_in_changed(r, changed, changed_ranges)
+                if not is_suppressed(r) and result_in_changed(r, changed, changed_ranges)
             ]
             runs.append(filtered)
         sarif = {'version': raw.get('version', '2.1.0'), 'runs': runs}
@@ -147,6 +165,7 @@ if changed_files_file:
             'scan_exit': scan_exit,
             'exec_errors': exec_errors,
             'total_all': total_all,
+            'suppressed': suppressed,
             'warnings': warnings,
             'warning_detail': notification_detail,
         }
@@ -160,10 +179,11 @@ else:
         sarif = None
         scope = {'scoped': False,
                  'reason': 'invalid_sarif' if sarif_exists else 'no_sarif',
-                 'scan_ok': False, 'total_all': 0,
+                 'scan_ok': False, 'total_all': 0, 'suppressed': 0,
                  'warnings': 0, 'warning_detail': {}, 'exec_errors': 0}
     else:
         scope = {'scoped': False, 'reason': 'unknown', 'scan_ok': True, 'total_all': 0,
+                 'suppressed': 0,
                  'warnings': 0, 'warning_detail': {}, 'exec_errors': 0}
         loaded_scope = load_json(scope_path)
         if loaded_scope:
@@ -172,9 +192,11 @@ else:
             # Missing, empty, or corrupt scope data means the scan status is
             # unknown. Never keep the default scan_ok=True in that case.
             scope = {'scoped': False, 'reason': 'invalid_sarif', 'scan_ok': False,
-                     'total_all': 0, 'warnings': 0, 'warning_detail': {}, 'exec_errors': 0}
+                     'total_all': 0, 'suppressed': 0,
+                     'warnings': 0, 'warning_detail': {}, 'exec_errors': 0}
 
 totals = count_findings(sarif)
+suppressed = scope.get('suppressed', 0)
 
 analyze_outcome = os.environ.get('ANALYZE_RESULT', '')
 scan_failed = (
@@ -240,6 +262,7 @@ lines += [
     '',
     f"{C['labels']['issues']}{scope.get('total_all', 0)} · "
     f"{C['labels']['changed']}{totals['results']}",
+    f"{C['labels']['suppressed']}{suppressed}",
     f"{C['labels']['errors']}{errors} · {C['labels']['warnings']}{warnings}",
     '',
     f"{C['labels']['analyze']}`{analyze_outcome}`",

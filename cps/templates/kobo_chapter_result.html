@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if ok %}Chapter saved{% else %}Chapter not saved{% endif %}</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #eef7f8;
+      color: #20343a;
+      font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+      font-size: 16px;
+      line-height: 1.45;
+    }
+    body { padding: 18px 16px; }
+    .header {
+      margin: 0 0 10px;
+      font-size: 19px;
+      font-weight: 700;
+    }
+    .header.error-header { color: #7a1f2b; }
+    .message {
+      margin: 0;
+      color: #1c5738;
+      font-weight: 600;
+    }
+    .message.error { color: #7a1f2b; }
+    .warning {
+      margin: 12px 0 0;
+      color: #6a3d0b;
+      font-size: 14px;
+    }
+    dl { margin: 12px 0 0; }
+    dt { font-weight: 700; color: #006d77; margin-top: 8px; }
+    dd { margin: 2px 0 0; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <h1 class="header{% if not ok %} error-header{% endif %}">{% if ok %}Chapter saved{% else %}Chapter not saved{% endif %}</h1>
+  <p class="message{% if not ok %} error{% endif %}">{{ message }}</p>
+
+  {% if duplicate_warning %}
+    <p class="warning">{{ duplicate_warning }}</p>
+  {% endif %}
+
+  {% if ok %}
+    <dl>
+      <dt>Chapter</dt>
+      <dd>{{ name }}</dd>
+      <dt>Location</dt>
+      <dd>{{ location }}</dd>
+      <dt>Updated formats</dt>
+      <dd>{{ formats|join(', ') }}</dd>
+    </dl>
+  {% endif %}
+</body>
+</html>
