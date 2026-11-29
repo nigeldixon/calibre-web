@@ -176,10 +176,15 @@ handle_page() {
         capture_current_book || log "could not read $DB"
     fi
 
-    # KEPUB page numbering restarts at 1 for each chapter. A large drop is a
-    # chapter change; an ordinary backwards page turn is not.
-    if [ -n "$last_page" ] && [ "$last_page" -ge 3 ] && [ "$new_page" -le 2 ]; then
-        resets=$((resets + 1))
+    # KEPUB page numbering restarts at 1 for each chapter. Only count a reset
+    # when a sequence that reached at least page 5 returns to page 1 from its
+    # latest high page. Ordinary backward turns (3 -> 2) do not qualify.
+    if [ -n "$last_page" ] && [ "$new_page" -eq 1 ] && [ "$last_page" -ge 5 ]; then
+        if [ -z "$max_page" ] || [ "$last_page" -ge "$max_page" ]; then
+            resets=$((resets + 1))
+            # max_page tracks the current chapter, so start over after a reset.
+            max_page=$new_page
+        fi
     fi
 
     page=$new_page
@@ -350,6 +355,8 @@ last_page=$(state_value last_page)
 max_page=$(state_value max_page)
 resets=$(state_value resets)
 [ -n "$resets" ] || resets=0
+case "$last_page" in ''|*[!0-9]*) last_page= ;; esac
+case "$max_page" in ''|*[!0-9]*) max_page= ;; esac
 
 find_qndb
 if [ -z "$QNDB" ]; then

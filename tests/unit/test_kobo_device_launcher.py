@@ -851,9 +851,45 @@ def test_tracker_records_page_events_and_chapter_resets(device):
     assert state["view"] == "HomePageView"
     assert state["page"] == "1"
     assert state["last_page"] == "1"
-    assert state["max_page"] == "13"
+    assert state["max_page"] == "1"
     assert state["resets"] == "1"
     assert state["updated"].isdigit()
+
+
+def test_tracker_ignores_ordinary_backward_page_turns(device):
+    write_stub(
+        device.bin_dir / "qndb",
+        "\n".join([
+            'if [ "$1" = "-m" ]; then',
+            '    printf "HomePageView\\n"',
+            "    exit 0",
+            "fi",
+            'counter=${KOBO_TRACKER_EVENT_COUNTER}',
+            'n=$(cat "$counter" 2>/dev/null || printf 0)',
+            'n=$((n + 1))',
+            'printf "%s" "$n" > "$counter"',
+            'case "$n" in',
+            "    1) printf 'rvPageChanged 1\\n' ;;",
+            "    2) printf 'rvPageChanged 2\\n' ;;",
+            "    3) printf 'rvPageChanged 3\\n' ;;",
+            "    4) printf 'rvPageChanged 2\\n' ;;",
+            "    5) printf 'rvPageChanged 1\\n' ;;",
+            "esac",
+            "exit 0",
+        ]) + "\n",
+    )
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_tracker(device)
+
+    state = {}
+    for line in (device.addon / "page-state.txt").read_text(encoding="utf-8").splitlines():
+        key, _, value = line.partition("=")
+        state[key] = value
+    assert state["page"] == "1"
+    assert state["last_page"] == "1"
+    assert state["max_page"] == "3"
+    assert state["resets"] == "0"
 
 
 def test_tracker_captures_current_book_when_reader_opens(device):

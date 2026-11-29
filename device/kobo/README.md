@@ -156,7 +156,7 @@ resets=1
 updated=1764223800
 ```
 
-The UUID and title are captured when Nickel opens the reader, so the launcher does not have to guess the current book from `ReadStatus`/`DateLastRead`. A page change updates `page`. A KEPUB chapter change normally resets the page number, which increments `resets`. The launcher combines that with `KoboReader.sqlite` to choose the chapter file.
+The UUID and title are captured when Nickel opens the reader, so the launcher does not have to guess the current book from `ReadStatus`/`DateLastRead`. A page change updates `page`, and `max_page` tracks the current chapter. A KEPUB chapter change normally returns to page 1 from the chapter's high page, which increments `resets`. The launcher combines that with `KoboReader.sqlite` to choose the chapter file.
 
 For more detail, uncomment one of the debug menu entries, reboot, and run it. **Add chapter (debug)** writes `/mnt/onboard/.adds/calibre-web-chapters/debug.txt` containing the device architecture, selected SQLite reader, parsed endpoint, UUID, title, final URL, and tracker state. Copy that file off the device when reporting an issue.
 
@@ -211,7 +211,7 @@ The script downloads the pinned SQLite amalgamation, patches out static-glibc `p
 ## Notes / caveats
 
 - Nickel does not write the reading position to `KoboReader.sqlite` on page turns. The page tracker fills that gap using NickelDBus `rvPageChanged`.
-- On firmware 4.46, `___NumPages` is `-1`; the tracker therefore uses page-number resets for KEPUB chapter detection. Backwards jumps or very short chapters can leave the estimate wrong. The form intentionally does not expose a location override; reopen the book at the intended page and run **Add chapter mark** again if the estimate is wrong.
+- On firmware 4.46, `___NumPages` is `-1`; the tracker therefore uses page-number resets for KEPUB chapter detection. A reset is only counted when page numbering returns to 1 from at least page 5 at the chapter's high page, so ordinary backward turns are ignored. Very short chapters can still leave the estimate wrong. The form intentionally does not expose a location override; reopen the book at the intended page and run **Add chapter mark** again if the estimate is wrong.
 - Tracker state stays fresh through idle reading while its PID file points at a live `track_page.sh`; the five-minute timestamp check is only a fallback for devices where that check is unavailable. If no fresh tracker state exists, the launcher falls back to its old `ReadStatus`/`DateLastRead` query and to `ChapterIDBookmarked`, both of which may be stale.
 - Both the launcher and tracker probe each SQLite reader before using it. A bundled ARM binary that cannot execute (including signal deaths such as `SIGILL`) is skipped in favour of a system `sqlite3` or Python's `sqlite3` module.
 - The launcher's server check uses `GET /kobo/<token>/chapters/<uuid>?check=1`, which returns `{"served": true}` or `{"served": false}` without opening a dialog or form. If the check says the book is not served, sync that book from calibre-web first.
