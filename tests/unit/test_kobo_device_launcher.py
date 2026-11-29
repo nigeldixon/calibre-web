@@ -59,6 +59,7 @@ def device(tmp_path):
     bin_dir.mkdir()
     qndb_log = tmp_path / "qndb.log"
     wget_log = tmp_path / "wget.log"
+    wget_post_log = tmp_path / "wget-post.log"
     sqlite_log = tmp_path / "sqlite.log"
     python_log = tmp_path / "python.log"
 
@@ -105,6 +106,9 @@ def device(tmp_path):
                 'for arg in "$@"; do',
                 '    printf "%s\\n" "$arg" >> "$KOBO_QNDB_LOG"',
                 "done",
+                'if [ "$1" = "-s" ]; then',
+                '    printf "%s\\n" "$KOBO_DIALOG_RESPONSE"',
+                "fi",
                 'exit "${QNDB_EXIT_CODE:-0}"',
             ]
         )
@@ -116,7 +120,16 @@ def device(tmp_path):
             [
                 'for last do :; done',
                 'printf "%s\\n" "$last" >> "$KOBO_WGET_LOG"',
-                'case "$last" in',
+                'case "$*" in',
+                '    *--post-data*)',
+                '        printf "%s\\n" "$last" >> "$KOBO_WPOST_LOG"',
+                '        [ "${WGET_POST_UNSUPPORTED:-0}" = "1" ] && exit 1',
+                '        ;;',
+                'esac',
+                'case "$*" in',
+                '    *--post-data*|*/chapters/*/api?*)',
+                '        if [ -n "${KOBO_API_RESPONSE:-}" ]; then printf "%s\\n" "$KOBO_API_RESPONSE"; else printf "saved=1\\nname=Native mark\\nlocation=chapter1.xhtml\\n"; fi',
+                '        ;;',
                 '    */result?*)',
                 '        if [ -n "${KOBO_RESULT_RESPONSE:-}" ]; then printf "%s\\n" "$KOBO_RESULT_RESPONSE"; else printf "saved=0\\n"; fi',
                 '        ;;',
@@ -139,8 +152,13 @@ def device(tmp_path):
             "KOBO_READER_DB": str(db),
             "KOBO_QNDB_LOG": str(qndb_log),
             "KOBO_WGET_LOG": str(wget_log),
+            "KOBO_WPOST_LOG": str(wget_post_log),
             "KOBO_WGET_RESPONSE": "",
             "KOBO_RESULT_RESPONSE": "",
+            "KOBO_API_RESPONSE": (
+                "saved=1\nname=Native mark\nlocation=chapter1.xhtml"
+            ),
+            "KOBO_DIALOG_RESPONSE": "dlgConfirmTextInput Native mark",
             "WGET_EXIT_CODE": "0",
             "KOBO_RESULT_ATTEMPTS": "0",
             "KOBO_RESULT_INTERVAL": "0",
@@ -164,6 +182,7 @@ def device(tmp_path):
         bin_dir=bin_dir,
         qndb_log=qndb_log,
         wget_log=wget_log,
+        wget_post_log=wget_post_log,
         sqlite_log=sqlite_log,
         python_log=python_log,
     )
@@ -213,6 +232,12 @@ def wget_urls(device):
     return device.wget_log.read_text(encoding="utf-8").splitlines()
 
 
+def wget_post_urls(device):
+    if not device.wget_post_log.exists():
+        return []
+    return device.wget_post_log.read_text(encoding="utf-8").splitlines()
+
+
 def sqlite_calls(device):
     if not device.sqlite_log.exists():
         return []
@@ -248,7 +273,7 @@ def test_launcher_parses_config_and_opens_modal_browser(device):
     device.env["FAKE_TITLE"] = "Dracula & Co / Page 1"
     device.env["FAKE_LOCATION"] = "OEBPS/chapter1.xhtml#kobo.1.1"
 
-    result = run_launcher(device)
+    result = run_launcher(device, "--browser")
 
     assert result.returncode == 0, result.stderr
     expected_url = (
@@ -264,7 +289,7 @@ def test_launcher_parses_config_and_opens_modal_browser(device):
 def test_launcher_prefills_selected_text_in_form_url(device):
     selected = 'Page 12 & "the end"'
 
-    result = run_launcher(device, selected)
+    result = run_launcher(device, "--browser", selected)
 
     assert result.returncode == 0, result.stderr
     expected_url = (
@@ -275,8 +300,74 @@ def test_launcher_prefills_selected_text_in_form_url(device):
     assert_browser_url(device, expected_url)
 
 
-def test_launcher_reads_current_book_from_kobo_database(device):
+def test_launcher_uses_native_dialog_and_api_by_default(device):
+    selected = 'Page 12 & "the end"'
+    device.env["KOBO_DIALOG_RESPONSE"] = "dlgConfirmTextInput Chapter twelve"
+
+    result = run_launcher(device, selected)
+
+    assert result.returncode == 0, result.stderr
+    assert_no_browser_call(device)
+    calls = qndb_calls(device)
+    assert ["-m", "dlgConfirmCreate", "true"] in calls
+    assert ["-m", "dlgConfirmSetTitle", "Add chapter mark"] in calls
+    assert ["-m", "dlgConfirmSetAccept", "Save"] in calls
+    assert ["-m", "dlgConfirmSetReject", "Cancel"] in calls
+    assert ["-m", "dlgConfirmSetModal", "true"] in calls
+    assert ["-m", "dlgConfirmSetLEPlaceholder", selected] in calls
+    shows = [call for call in calls if call[:2] == ["-s", "dlgConfirmTextInput"]]
+    assert len(shows) == 1
+    assert shows[0][-2:] == ["-m", "dlgConfirmShow"]
+    assert wget_post_urls(device) == [
+        f"{DEFAULT_BASE}/chapters/{DEFAULT_UUID}/api"
+    ]
+
+
+def test_native_dialog_cancel_does_not_save(device):
+    device.env["KOBO_DIALOG_RESPONSE"] = "dlgConfirmTextInput "
+
     result = run_launcher(device)
+
+    assert result.returncode == 0, result.stderr
+    assert_no_browser_call(device)
+    assert not wget_post_urls(device)
+    assert not any("INSERT INTO content" in line
+                   for call in sqlite_calls(device) for line in call)
+
+
+def test_native_api_failure_is_reported(device):
+    device.env["KOBO_API_RESPONSE"] = "saved=0\nerror=Location is required"
+
+    result = run_launcher(device)
+
+    assert result.returncode == 1
+    assert "Chapter could not be saved: Location is required" in error_log(device)
+    assert not any("INSERT INTO content" in line
+                   for call in sqlite_calls(device) for line in call)
+
+
+def test_native_api_retries_as_get_without_post_support(device):
+    device.env["WGET_POST_UNSUPPORTED"] = "1"
+
+    result = run_launcher(device)
+
+    assert result.returncode == 0, result.stderr
+    assert any(f"/chapters/{DEFAULT_UUID}/api?" in url
+               for url in wget_urls(device))
+
+
+def test_native_qndb_failure_is_reported(device):
+    device.env["QNDB_EXIT_CODE"] = "1"
+
+    result = run_launcher(device)
+
+    assert result.returncode == 1
+    assert "qndb dlgConfirm failed" in error_log(device)
+    assert not wget_post_urls(device)
+
+
+def test_launcher_reads_current_book_from_kobo_database(device):
+    result = run_launcher(device, "--browser")
 
     assert result.returncode == 0, result.stderr
     calls = sqlite_calls(device)
@@ -318,7 +409,7 @@ def test_launcher_falls_back_to_python_sqlite3(device):
         (device.bin_dir / name).symlink_to(source)
     device.env["PATH"] = str(device.bin_dir)
 
-    result = run_launcher(device)
+    result = run_launcher(device, "--browser")
 
     assert result.returncode == 0, error_log(device) or result.stderr
     python_log = device.python_log.read_text(encoding="utf-8")
@@ -507,7 +598,7 @@ def test_missing_qndb_is_reported(device):
 def test_qndb_failure_is_reported(device):
     device.env["QNDB_EXIT_CODE"] = "1"
 
-    result = run_launcher(device)
+    result = run_launcher(device, "--browser")
 
     assert result.returncode == 1
     assert "qndb bwmOpenBrowser failed" in error_log(device)
@@ -527,7 +618,7 @@ def test_nickelmenu_config_has_minimal_visible_entries():
         "menu_item :selection :Add chapter mark :cmd_spawn "
         f":quiet:{script} '{{1|S|$}}'" in visible
     )
-    assert "menu_item :browser :Quit :nickel_misc :home" in visible
+    assert "menu_item :browser :Quit :nickel_misc :home" not in visible
     assert not any(":main :" in line for line in visible)
     assert "http://" not in config
 
@@ -539,6 +630,17 @@ def test_diagnostic_menu_entries_are_commented_out():
     assert (
         f"# menu_item :main :Add chapter mark :cmd_spawn :quiet:{script}/add_chapter.sh"
         in config
+    )
+    assert (
+        f"# menu_item :reader :Add chapter (browser) :cmd_spawn :quiet:"
+        f"{script}/add_chapter.sh --browser" in config
+    )
+    assert (
+        f"# menu_item :selection :Add chapter (browser) :cmd_spawn :quiet:"
+        f"{script}/add_chapter.sh --browser '{{1|S|$}}'" in config
+    )
+    assert (
+        "# menu_item :browser :Quit :nickel_misc :home" in config
     )
     assert (
         f"# menu_item :reader :Add chapter (debug reader) :cmd_spawn :quiet:"
@@ -576,7 +678,7 @@ def test_launcher_uses_tracker_chapter_when_state_is_fresh(device):
     )
     device.env["FAKE_LOCATION"] = "OEBPS/chapter1.xhtml#kobo.1.1"
 
-    result = run_launcher(device)
+    result = run_launcher(device, "--browser")
 
     assert result.returncode == 0, result.stderr
     calls = sqlite_calls(device)
@@ -608,7 +710,7 @@ def test_launcher_ignores_stale_tracker_state(device):
         encoding="utf-8",
     )
 
-    result = run_launcher(device)
+    result = run_launcher(device, "--browser")
 
     assert result.returncode == 0, result.stderr
     assert len(sqlite_calls(device)) == 1
@@ -777,7 +879,7 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
     device.env["KOBO_RESULT_RESPONSE"] = (
         "saved=1\nname=Page 12\nlocation=OEBPS/chapter1.xhtml")
 
-    result = run_launcher(device)
+    result = run_launcher(device, "--browser")
 
     assert result.returncode == 0, result.stderr
     urls = wget_urls(device)
@@ -821,6 +923,29 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
     assert book_row == (
         2, "OEBPS/chapter1.xhtml#kobo.1.1",
     )
+
+
+def test_native_flow_uses_server_normalized_values_for_local_row(device):
+    device.env["KOBO_SQLITE_CHAPTER_ROWS"] = kepub_sqlite_rows()
+    device.env["KOBO_API_RESPONSE"] = (
+        "saved=1\nname=Server name\nlocation=OEBPS/chapter1.xhtml")
+
+    result = run_launcher(device)
+
+    assert result.returncode == 0, result.stderr
+    assert_no_browser_call(device)
+    assert wget_post_urls(device) == [
+        f"{DEFAULT_BASE}/chapters/{DEFAULT_UUID}/api"
+    ]
+    urls = wget_urls(device)
+    assert any(url.endswith("&check=1") for url in urls)
+    assert not any("/result?client=" in url for url in urls)
+    writes = [call for call in sqlite_calls(device)
+              if any("INSERT INTO content" in line for line in call)]
+    assert len(writes) == 1
+    sql = "\n".join(writes[0][1:])
+    assert "'Server name'" in sql
+    assert f"NULLIF('{DEFAULT_UUID}!OEBPS!chapter1.xhtml','')" in sql
 
 
 def test_launcher_preserves_nested_kepub_path_in_new_toc_row(device):
@@ -887,7 +1012,7 @@ def test_launcher_preserves_nested_kepub_path_in_new_toc_row(device):
     device.env["KOBO_RESULT_RESPONSE"] = (
         f"saved=1\nname=New mark\nlocation={target}#kobo.1.1")
 
-    result = run_launcher(device)
+    result = run_launcher(device, "--browser")
 
     assert result.returncode == 0, result.stderr
     calls = sqlite_calls(device)
@@ -936,7 +1061,7 @@ def test_launcher_rejects_unknown_chapter_location(device):
     device.env["KOBO_RESULT_RESPONSE"] = (
         "saved=1\nname=Bogus\nlocation=Text/not-in-book.xhtml")
 
-    result = run_launcher(device)
+    result = run_launcher(device, "--browser")
 
     assert result.returncode == 0, result.stderr
     assert not any("INSERT INTO content" in line
@@ -1016,7 +1141,7 @@ def test_launcher_reuses_toc_row_and_strips_location_fragment(device):
         "saved=1\nname=Fresh mark\n"
         "location=OEBPS/chapter1.xhtml#kobo.1.1")
 
-    result = run_launcher(device)
+    result = run_launcher(device, "--browser")
 
     assert result.returncode == 0, result.stderr
     calls = sqlite_calls(device)
@@ -1051,7 +1176,7 @@ def test_launcher_does_not_write_database_when_save_incomplete(device):
     device.env["KOBO_RESULT_INTERVAL"] = "0"
     device.env["KOBO_RESULT_RESPONSE"] = "saved=0"
 
-    result = run_launcher(device)
+    result = run_launcher(device, "--browser")
 
     assert result.returncode == 0, result.stderr
     assert not any("INSERT INTO content" in line
@@ -1075,7 +1200,7 @@ def test_launcher_writes_local_row_with_python_sqlite_fallback(device):
     device.env["KOBO_RESULT_RESPONSE"] = (
         "saved=1\nname=Python mark\nlocation=OEBPS/chapter1.xhtml")
 
-    result = run_launcher(device)
+    result = run_launcher(device, "--browser")
 
     assert result.returncode == 0, error_log(device) or result.stderr
     python_log = device.python_log.read_text(encoding="utf-8")

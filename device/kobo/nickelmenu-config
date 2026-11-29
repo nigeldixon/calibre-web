@@ -2,22 +2,23 @@
 # Copy this file to: .adds/nm/calibre-web-chapters
 # Requires NickelMenu and NickelDBus (qndb). Reboot after copying.
 
-# Reader overflow menu: mark the book currently open. The page tracker is
-# started at boot by /etc/init.d/calibre-web-chapters, so this single entry
-# works for whichever book is open. Unserved books show a toast instead of a
-# browser error.
+# Reader overflow menu: mark the book currently open with a native dialog. The
+# page tracker is started at boot by /etc/init.d/calibre-web-chapters, so this
+# single entry works for whichever book is open. Unserved books show a toast.
 menu_item :reader :Add chapter mark :cmd_spawn :quiet:/mnt/onboard/.adds/calibre-web-chapters/add_chapter.sh
 
-# Selection menu: use the highlighted text as the chapter-name prefill. The
-# location still comes from the current book/page tracker.
+# Selection menu: the highlighted text becomes a hint in the native dialog.
+# The location still comes from the current book/page tracker.
 menu_item :selection :Add chapter mark :cmd_spawn :quiet:/mnt/onboard/.adds/calibre-web-chapters/add_chapter.sh '{1|S|$}'
 
-# Firmware 4.23+ cannot leave the full-screen browser otherwise.
-menu_item :browser :Quit :nickel_misc :home
-
 # Diagnostic entries, disabled by default. Uncomment and reboot to use them.
+# The browser entries keep the older modal form available as a fallback.
 # menu_item :main :Add chapter mark :cmd_spawn :quiet:/mnt/onboard/.adds/calibre-web-chapters/add_chapter.sh
+# menu_item :reader :Add chapter (browser) :cmd_spawn :quiet:/mnt/onboard/.adds/calibre-web-chapters/add_chapter.sh --browser
+# menu_item :selection :Add chapter (browser) :cmd_spawn :quiet:/mnt/onboard/.adds/calibre-web-chapters/add_chapter.sh --browser '{1|S|$}'
 # menu_item :main :Add chapter (debug) :cmd_spawn :quiet:/mnt/onboard/.adds/calibre-web-chapters/add_chapter.sh --debug
 # menu_item :reader :Add chapter (debug reader) :cmd_spawn :quiet:/mnt/onboard/.adds/calibre-web-chapters/add_chapter.sh --debug
 # menu_item :main :Start chapter tracker :cmd_spawn :quiet:/mnt/onboard/.adds/calibre-web-chapters/track_page.sh
 # menu_item :main :Reload page tracker :cmd_spawn :quiet:/mnt/onboard/.adds/calibre-web-chapters/track_page.sh --restart
+# Firmware 4.23+ cannot leave the full-screen browser otherwise.
+# menu_item :browser :Quit :nickel_misc :home

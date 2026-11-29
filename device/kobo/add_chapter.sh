@@ -2,8 +2,11 @@
 # Calibre-Web Kobo chapter-mark launcher.
 #
 # Reads the current book from the Kobo database and the auth token from the
-# configured calibre-web api_endpoint, then opens the chapter form in a modal
-# Nickel browser through NickelDBus (qndb).
+# configured calibre-web api_endpoint, then asks for the chapter name with a
+# native NickelDBus dialog and posts it to the calibre-web chapter API.
+#
+# Pass --browser to use the older modal-browser form instead. The browser flow
+# remains available for firmware where the native dialog is unsuitable.
 #
 # Install to: /mnt/onboard/.adds/calibre-web-chapters/add_chapter.sh
 
@@ -160,9 +163,27 @@ http_get() {
     fi
 }
 
+# Small HTTP POST helper for the native flow. BusyBox wget builds vary, so a
+# failed --post-data attempt is retried as a query string by the caller.
+http_post() {
+    url=$1
+    data=$2
+    if command_exists wget; then
+        wget -q -O - --post-data="$data" "$url" 2>>"$LOG"
+    elif command_exists /usr/bin/wget; then
+        /usr/bin/wget -q -O - --post-data="$data" "$url" 2>>"$LOG"
+    elif command_exists /bin/wget; then
+        /bin/wget -q -O - --post-data="$data" "$url" 2>>"$LOG"
+    elif command_exists busybox; then
+        busybox wget -q -O - --post-data="$data" "$url" 2>>"$LOG"
+    else
+        return 127
+    fi
+}
+
 # Ask the server whether this book is served from this library. This is the
-# device-side allow-list: it avoids opening a browser page that would only
-# report "Book not found". Returns 0 served, 1 not served, 2 unreachable.
+# device-side allow-list: it avoids asking for a name when the book is not in
+# this library. Returns 0 served, 1 not served, 2 unreachable.
 book_is_served() {
     check_url="$1"
     case "$check_url" in
@@ -259,6 +280,23 @@ new_client_id() {
     printf 'cw%s-%s-%s' "$now" "$$" "$random"
 }
 
+# Parse the compact line response used by both the native API and the browser
+# result marker.
+read_chapter_save() {
+    response=$1
+    saved=$(printf '%s\n' "$response" | sed -n 's/^saved=//p' | tail -n 1)
+    [ "$saved" = "1" ] || return 1
+    CHAPTER_SAVE_NAME=$(
+        printf '%s\n' "$response" | sed -n 's/^name=//p' | tail -n 1)
+    CHAPTER_SAVE_LOCATION=$(
+        printf '%s\n' "$response" | sed -n 's/^location=//p' | tail -n 1)
+    return 0
+}
+
+chapter_save_error() {
+    printf '%s\n' "$1" | sed -n 's/^error=//p' | tail -n 1
+}
+
 # Poll the one-shot result marker written by a successful form POST. The
 # launcher stays alive in the background while the modal browser is open.
 poll_chapter_result() {
@@ -272,15 +310,8 @@ poll_chapter_result() {
     while [ "$attempt" -lt "$attempts" ]; do
         response=$(http_get "$result_url")
         status=$?
-        if [ "$status" -eq 0 ]; then
-            saved=$(printf '%s\n' "$response" | sed -n 's/^saved=//p' | tail -n 1)
-            if [ "$saved" = "1" ]; then
-                CHAPTER_SAVE_NAME=$(
-                    printf '%s\n' "$response" | sed -n 's/^name=//p' | tail -n 1)
-                CHAPTER_SAVE_LOCATION=$(
-                    printf '%s\n' "$response" | sed -n 's/^location=//p' | tail -n 1)
-                return 0
-            fi
+        if [ "$status" -eq 0 ] && read_chapter_save "$response"; then
+            return 0
         fi
         attempt=$((attempt + 1))
         if [ "$attempt" -lt "$attempts" ]; then
@@ -288,6 +319,50 @@ poll_chapter_result() {
         fi
     done
     return 1
+}
+
+# Ask NickelDBus for a chapter name through the native line-edit dialog. The
+# selected text can only be a placeholder: NickelDBus exposes no method for
+# setting the initial text of a line-edit dialog.
+ask_chapter_name() {
+    "$QNDB" -m dlgConfirmCreate true >/dev/null 2>&1 ||
+        return 1
+    "$QNDB" -m dlgConfirmSetTitle "Add chapter mark" >/dev/null 2>&1 ||
+        return 1
+    "$QNDB" -m dlgConfirmSetAccept "Save" >/dev/null 2>&1 ||
+        return 1
+    "$QNDB" -m dlgConfirmSetReject "Cancel" >/dev/null 2>&1 ||
+        return 1
+    "$QNDB" -m dlgConfirmSetModal true >/dev/null 2>&1 ||
+        return 1
+    if [ -n "$SELECTED_NAME" ]; then
+        "$QNDB" -m dlgConfirmSetLEPlaceholder "$SELECTED_NAME" >/dev/null 2>&1 ||
+            return 1
+    fi
+    dialog_out=$(
+        "$QNDB" -s dlgConfirmTextInput -t "${KOBO_DIALOG_TIMEOUT-600000}" \
+            -m dlgConfirmShow 2>>"$LOG"
+    ) || return 1
+    CHAPTER_NAME=$(
+        printf '%s\n' "$dialog_out" |
+            sed -n 's/^dlgConfirmTextInput //p' | tail -n 1)
+    [ -n "$CHAPTER_NAME" ] || return 2
+    return 0
+}
+
+# Post the chapter to the API. Some minimal wget builds lack --post-data, so
+# fall back to the GET form of the same endpoint.
+save_chapter_api() {
+    api_url=$1
+    api_data=$2
+    status=0
+    response=$(http_post "$api_url" "$api_data") || status=$?
+    if [ "$status" -ne 0 ]; then
+        log "wget POST failed with status $status; retrying API as GET"
+        response=$(http_get "$api_url?$api_data") || return 1
+    fi
+    API_RESPONSE=$response
+    return 0
 }
 
 # Add a TOC row to the device database. The row is cloned from the native
@@ -526,6 +601,7 @@ MODE=
 SELECTED_NAME=
 case "${1:-}" in
     --debug) MODE=--debug; SELECTED_NAME=${2:-} ;;
+    --browser) MODE=--browser; SELECTED_NAME=${2:-} ;;
     *) SELECTED_NAME=${1:-} ;;
 esac
 
@@ -606,6 +682,7 @@ if [ -n "$SELECTED_NAME" ]; then
 fi
 url="$base/chapters/$uuid?$query"
 result_url="$base/chapters/$uuid/result?client=$client"
+api_url="$base/chapters/$uuid/api"
 
 # Debug first, so it also reports books whose ContentID is not a UUID.
 if [ "$MODE" = "--debug" ]; then
@@ -620,6 +697,7 @@ if [ "$MODE" = "--debug" ]; then
         printf 'location: %s\n' "$location"
         printf 'client:   %s\n' "$client"
         printf 'url:      %s\n' "$url"
+        printf 'api:      %s\n' "$api_url"
         printf 'tracker:  view=%s page=%s uuid=%s resets=%s updated=%s\n' \
             "$tracker_view" "$tracker_page" "$tracker_uuid" "$tracker_resets" "$tracker_updated"
     } > "$DEBUG_LOG" 2>/dev/null || fail "Could not write $DEBUG_LOG"
@@ -654,8 +732,9 @@ case "$uuid" in
     *) fail "Current book '$title' was not synced from calibre-web (ContentID=$uuid)." ;;
 esac
 
-# Ask calibre-web whether this UUID is served by this library before opening
-# the browser. A missing HTTP client falls back to opening the form directly.
+# Ask calibre-web whether this UUID is served by this library before prompting
+# for a name or opening the browser. A missing HTTP client falls back to opening
+# the browser form directly.
 check_status=0
 book_is_served "$url" || check_status=$?
 case "$check_status" in
@@ -666,16 +745,49 @@ esac
 
 [ -n "$QNDB" ] || fail "qndb not found; install NickelDBus."
 
-"$QNDB" -m bwmOpenBrowser true "$url" >/dev/null 2>&1 || fail "qndb bwmOpenBrowser failed (is NickelDBus running?)."
+# Reserved browser flow: the older modal form is kept behind --browser.
+if [ "$MODE" = "--browser" ]; then
+    "$QNDB" -m bwmOpenBrowser true "$url" >/dev/null 2>&1 || fail "qndb bwmOpenBrowser failed (is NickelDBus running?)."
 
-# Stay alive long enough for the form to be submitted. A successful save is
-# reported through a one-shot marker and added to the device database here,
-# so Nickel sees the new chapter without waiting for a sync.
-if poll_chapter_result "$result_url"; then
+    # Stay alive long enough for the form to be submitted. A successful save is
+    # reported through a one-shot marker and added to the device database here.
+    if poll_chapter_result "$result_url"; then
+        if ! insert_local_chapter "$uuid" "$title" \
+                "$CHAPTER_SAVE_NAME" "$CHAPTER_SAVE_LOCATION"; then
+            log "Chapter was saved, but the local KoboReader.sqlite update failed"
+            toast "Saved, but reader chapter list could not be updated"
+        fi
+    fi
+    exit 0
+fi
+
+if ! command_exists wget && ! command_exists /usr/bin/wget &&
+   ! command_exists /bin/wget && ! command_exists busybox; then
+    fail "wget not found; it is needed to save the chapter."
+fi
+
+ask_chapter_name
+dialog_status=$?
+case "$dialog_status" in
+    0) ;;
+    1) fail "qndb dlgConfirm failed (is NickelDBus running?)." ;;
+    2) exit 0 ;;
+    *) exit 0 ;;
+esac
+
+api_data="name=$(urlencode "$CHAPTER_NAME")&location=$(urlencode "$location")&client=$client"
+save_chapter_api "$api_url" "$api_data" ||
+    fail "Could not contact calibre-web; check Wi-Fi and the sync token."
+
+if read_chapter_save "$API_RESPONSE"; then
     if ! insert_local_chapter "$uuid" "$title" \
             "$CHAPTER_SAVE_NAME" "$CHAPTER_SAVE_LOCATION"; then
         log "Chapter was saved, but the local KoboReader.sqlite update failed"
         toast "Saved, but reader chapter list could not be updated"
     fi
+else
+    error=$(chapter_save_error "$API_RESPONSE")
+    [ -n "$error" ] || error="Chapter could not be saved"
+    fail "Chapter could not be saved: $error"
 fi
 exit 0

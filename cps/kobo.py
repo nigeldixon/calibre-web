@@ -669,6 +669,170 @@ def _chapter_target_for_structure(target, structure):
     return resolved
 
 
+def _get_chapter_book_context(book_uuid, allow_missing=False):
+    book = calibre_db.get_book_by_uuid(book_uuid)
+    if not book:
+        if allow_missing:
+            return None, _chapter_api_response(False, 404, error="Book not found in this library.")
+        return None, _chapter_result_response(
+            book_uuid, False, "Book not found in this library.", 404)
+
+    book_formats = [
+        data for data in book.data if data.format in ("EPUB", "KEPUB")]
+    if not book_formats:
+        if allow_missing:
+            return None, _chapter_api_response(False, 400, error="This book has no EPUB or KEPUB format.")
+        return None, _chapter_result_response(
+            book_uuid, False, "This book has no EPUB or KEPUB format.", 400)
+
+    format_entries = []
+    for book_format in book_formats:
+        path = _book_format_path(book, book_format)
+        try:
+            structure = epub_chapters.read_epub_structure(path)
+        except Exception as exc:
+            log.error("Kobo chapter form: cannot inspect %s: %s", path, exc)
+            if allow_missing:
+                return None, _chapter_api_response(False, 400, error="The book file could not be read.")
+            return None, _chapter_result_response(
+                book_uuid, False, "The book file could not be read.", 400)
+        format_entries.append({
+            "data": book_format,
+            "format": book_format.format,
+            "path": path,
+            "structure": structure,
+        })
+
+    reference = next(
+        (entry for entry in format_entries if entry["format"] == "KEPUB"),
+        format_entries[0])
+    structure = reference["structure"]
+    try:
+        toc_entries = epub_chapters.read_toc_entries(
+            reference["path"], structure=structure)
+    except Exception as exc:
+        log.warning("Kobo chapter form: cannot read current TOC: %s", exc)
+        toc_entries = []
+
+    return {
+        "book": book,
+        "book_formats": book_formats,
+        "format_entries": format_entries,
+        "reference": reference,
+        "structure": structure,
+        "toc_entries": toc_entries,
+    }, None
+
+
+def _resolve_chapter_save(book_uuid, ctx, name, raw_location):
+    structure = ctx["structure"]
+    toc_entries = ctx["toc_entries"]
+    format_entries = ctx["format_entries"]
+
+    if not name or len(name) > 200:
+        return None, {
+            "status": 400,
+            "error": "Enter a chapter name (200 characters or fewer).",
+            "duplicate_warning": "",
+        }
+    if not raw_location or len(raw_location) > 1000:
+        return None, {
+            "status": 400,
+            "error": "Choose or enter a chapter location.",
+            "duplicate_warning": "",
+        }
+
+    try:
+        target = epub_chapters.normalize_location(raw_location, structure.opf_dir)
+        duplicate_warning = _chapter_duplicate_warning(toc_entries, target)
+    except epub_chapters.ChapterLocationError:
+        return None, {
+            "status": 400,
+            "error": "That location is not a valid relative chapter path.",
+            "duplicate_warning": "",
+        }
+
+    format_targets = []
+    for entry in format_entries:
+        format_target = _chapter_target_for_structure(target, entry["structure"])
+        if format_target is None:
+            error = "That location is not a chapter in this book."
+            if len(format_entries) > 1:
+                error = "That location is not a chapter in the {} format.".format(
+                    entry["format"])
+            return None, {
+                "status": 400,
+                "error": error,
+                "duplicate_warning": duplicate_warning,
+            }
+        format_targets.append(format_target)
+
+    return {
+        "name": name,
+        "target": target,
+        "format_targets": format_targets,
+        "duplicate_warning": duplicate_warning,
+    }, None
+
+
+def _apply_chapter_save(book_uuid, ctx, save):
+    book = ctx["book"]
+    format_entries = ctx["format_entries"]
+    target = save["target"]
+    name = save["name"]
+    format_targets = save["format_targets"]
+    duplicate_warning = save["duplicate_warning"]
+
+    rewritten = []
+    try:
+        with _restorable_files([entry["path"] for entry in format_entries]):
+            for entry, format_target in zip(format_entries, format_targets):
+                members = epub_chapters.rewrite_epub_toc(
+                    entry["path"], name, format_target,
+                    structure=entry["structure"])
+                entry["data"].uncompressed_size = os.path.getsize(entry["path"])
+                rewritten.append({
+                    "format": entry["format"],
+                    "members": members,
+                })
+
+            try:
+                # Register Calibre's SQLite helpers before flushing the book
+                # update; otherwise a fresh process can fail with
+                # "no such function: title_sort".
+                calibre_db.create_functions(config)
+                book.last_modified = datetime.now(timezone.utc)
+                calibre_db.set_metadata_dirty(book.id)
+                calibre_db.session.commit()
+            except (IntegrityError, OperationalError, StaleDataError) as exc:
+                calibre_db.session.rollback()
+                raise ChapterDatabaseError(str(exc)) from exc
+    except ChapterDatabaseError as exc:
+        log.error_or_exception("Database error while saving chapter: {}".format(exc))
+        return None, {
+            "status": 500,
+            "error": "The book file changed but the database could not be updated.",
+            "duplicate_warning": duplicate_warning,
+        }
+    except Exception as exc:
+        log.error("Kobo chapter save failed for %s: %s", book_uuid, exc)
+        return None, {
+            "status": 500,
+            "error": "The book could not be updated.",
+            "duplicate_warning": duplicate_warning,
+        }
+
+    location = epub_chapters.target_to_string(target)
+    log.info("Kobo chapter %r added to book %s at %s", name, book_uuid, location)
+    return {
+        "name": name,
+        "location": location,
+        "formats": [item["format"] for item in rewritten],
+        "rewritten": rewritten,
+        "duplicate_warning": duplicate_warning,
+    }, None
+
+
 def _chapter_check_response(book_uuid, served, book_title="", error=None):
     """Minimal JSON response used by the device launcher as an allow-list."""
     payload = {"book_uuid": book_uuid, "served": bool(served)}
@@ -760,6 +924,23 @@ def _chapter_device_result_response(data):
         '\n'.join(lines) + '\n', content_type='text/plain; charset=utf-8')
 
 
+def _chapter_api_line(value):
+    return str(value).replace('\r', ' ').replace('\n', ' ').replace('\0', ' ')
+
+
+def _chapter_api_response(saved, status=200, name=None, location=None, error=None):
+    lines = ['saved=1' if saved else 'saved=0']
+    if saved:
+        lines.append('name=' + _chapter_api_line(name or ''))
+        lines.append('location=' + _chapter_api_line(location or ''))
+    else:
+        lines.append('error=' + _chapter_api_line(error or 'Unknown error'))
+    return Response(
+        '\n'.join(lines) + '\n',
+        content_type='text/plain; charset=utf-8',
+        status=status)
+
+
 @csrf.exempt
 @kobo.route("/chapters/<book_uuid>/result", methods=["GET"])
 @requires_kobo_auth
@@ -783,6 +964,41 @@ def HandleChapterResult(book_uuid):
             key: data[key] for key in ("name", "location") if key in data})
         return make_response(jsonify(payload), 200)
     return _chapter_device_result_response(data)
+
+
+@csrf.exempt
+@kobo.route("/chapters/<book_uuid>/api", methods=["GET", "POST"])
+@requires_kobo_auth
+@download_required
+def HandleChapterApi(book_uuid):
+    """Device-facing chapter-mark endpoint with compact plain-text responses."""
+    if not (current_user.role_edit() or current_user.role_admin()):
+        return _chapter_api_response(False, 403, error="Forbidden")
+
+    source = request.form if request.method == "POST" else request.args
+    name = source.get("name", "").strip()
+    raw_location = source.get("location", "").strip()
+    client = source.get("client", "").strip()
+
+    ctx, error_response = _get_chapter_book_context(book_uuid, allow_missing=True)
+    if error_response is not None:
+        return error_response
+
+    save, error = _resolve_chapter_save(book_uuid, ctx, name, raw_location)
+    if error is not None:
+        return _chapter_api_response(False, error["status"], error=error["error"])
+
+    result, error = _apply_chapter_save(book_uuid, ctx, save)
+    if error is not None:
+        return _chapter_api_response(False, error["status"], error=error["error"])
+
+    try:
+        _record_chapter_save(client, book_uuid, result["name"], result["location"])
+    except Exception as exc:
+        log.warning("Could not record chapter save for device: %s", exc)
+
+    return _chapter_api_response(
+        True, 200, name=result["name"], location=result["location"])
 
 
 @csrf.exempt
@@ -818,30 +1034,15 @@ def HandleChapterForm(book_uuid):
         return _chapter_check_response(
             book_uuid, False, getattr(book, "title", "") or device_title,
             "This book has no EPUB or KEPUB format.")
-    if not book_formats:
-        return _chapter_result_response(
-            book_uuid, False, "This book has no EPUB or KEPUB format.", 400)
 
-    format_entries = []
-    for book_format in book_formats:
-        path = _book_format_path(book, book_format)
-        try:
-            structure = epub_chapters.read_epub_structure(path)
-        except Exception as exc:
-            log.error("Kobo chapter form: cannot inspect %s: %s", path, exc)
-            return _chapter_result_response(
-                book_uuid, False, "The book file could not be read.", 400)
-        format_entries.append({
-            "data": book_format,
-            "format": book_format.format,
-            "path": path,
-            "structure": structure,
-        })
+    ctx, error_response = _get_chapter_book_context(book_uuid)
+    if error_response is not None:
+        return error_response
 
-    reference = next(
-        (entry for entry in format_entries if entry["format"] == "KEPUB"),
-        format_entries[0])
-    structure = reference["structure"]
+    book = ctx["book"]
+    format_entries = ctx["format_entries"]
+    structure = ctx["structure"]
+    toc_entries = ctx["toc_entries"]
     candidates = [{
         "value": candidate["href"],
         "label": candidate["label"],
@@ -849,12 +1050,6 @@ def HandleChapterForm(book_uuid):
 
     book_info = _chapter_book_details(book, book_formats)
     cover_url = _chapter_cover_url(book)
-    try:
-        toc_entries = epub_chapters.read_toc_entries(
-            reference["path"], structure=structure)
-    except Exception as exc:
-        log.warning("Kobo chapter form: cannot read current TOC: %s", exc)
-        toc_entries = []
     duplicate_warning = ""
 
     def form_response(name, selected_location, custom_location, **kwargs):
@@ -913,83 +1108,25 @@ def HandleChapterForm(book_uuid):
         raw_location = selected_location
     else:
         raw_location = custom_location or selected_location
-    if not raw_location or len(raw_location) > 1000:
+
+    save, error = _resolve_chapter_save(book_uuid, ctx, name, raw_location)
+    if error is not None:
+        duplicate_warning = error.get("duplicate_warning", "")
         return form_response(
-            name, "", raw_location[:1000],
-            error="Choose or enter a chapter location.",
-            status=400,
+            name, "", (raw_location or "")[:1000],
+            error=error["error"], status=error["status"],
             initial_location=initial_location,
             initial_custom_location=initial_custom_location,
             client=client)
 
-    try:
-        target = epub_chapters.normalize_location(
-            raw_location, structure.opf_dir)
-        duplicate_warning = _chapter_duplicate_warning(toc_entries, target)
-    except epub_chapters.ChapterLocationError:
-        return form_response(
-            name, "", raw_location[:1000],
-            error="That location is not a valid relative chapter path.",
-            status=400,
-            initial_location=initial_location,
-            initial_custom_location=initial_custom_location,
-            client=client)
-
-    format_targets = []
-    for entry in format_entries:
-        format_target = _chapter_target_for_structure(target, entry["structure"])
-        if format_target is None:
-            error = "That location is not a chapter in this book."
-            if len(format_entries) > 1:
-                error = "That location is not a chapter in the {} format.".format(
-                    entry["format"])
-            duplicate_warning = _chapter_duplicate_warning(toc_entries, target)
-            return form_response(
-                name, "", raw_location[:1000], error=error, status=400,
-                initial_location=initial_location,
-                initial_custom_location=initial_custom_location,
-                client=client)
-        format_targets.append(format_target)
-
-    rewritten = []
-    try:
-        with _restorable_files([entry["path"] for entry in format_entries]):
-            for entry, format_target in zip(format_entries, format_targets):
-                members = epub_chapters.rewrite_epub_toc(
-                    entry["path"], name, format_target,
-                    structure=entry["structure"])
-                entry["data"].uncompressed_size = os.path.getsize(entry["path"])
-                rewritten.append({
-                    "format": entry["format"],
-                    "members": members,
-                })
-
-            try:
-                # Register Calibre's SQLite helpers before flushing the book
-                # update; otherwise a fresh process can fail with
-                # "no such function: title_sort".
-                calibre_db.create_functions(config)
-                book.last_modified = datetime.now(timezone.utc)
-                calibre_db.set_metadata_dirty(book.id)
-                calibre_db.session.commit()
-            except (IntegrityError, OperationalError, StaleDataError) as exc:
-                calibre_db.session.rollback()
-                raise ChapterDatabaseError(str(exc)) from exc
-    except ChapterDatabaseError as exc:
-        log.error_or_exception("Database error while saving chapter: {}".format(exc))
+    duplicate_warning = save["duplicate_warning"]
+    result, error = _apply_chapter_save(book_uuid, ctx, save)
+    if error is not None:
         return _chapter_result_response(
-            book_uuid, False,
-            "The book file changed but the database could not be updated.", 500)
-    except Exception as exc:
-        log.error("Kobo chapter save failed for %s: %s", book_uuid, exc)
-        return _chapter_result_response(
-            book_uuid, False, "The book could not be updated.", 500)
+            book_uuid, False, error["error"], error["status"])
 
-    location = epub_chapters.target_to_string(target)
-    log.info(
-        "Kobo chapter %r added to book %s at %s", name, book_uuid, location)
     try:
-        _record_chapter_save(client, book_uuid, name, location)
+        _record_chapter_save(client, book_uuid, result["name"], result["location"])
     except Exception as exc:
         # The server rewrite is durable; device-side feedback is best-effort.
         log.warning("Could not record chapter save for device: %s", exc)
@@ -997,11 +1134,11 @@ def HandleChapterForm(book_uuid):
         book_uuid,
         True,
         "Chapter mark saved. The book will update on your next device sync.",
-        name=name,
-        location=location,
-        formats=[item["format"] for item in rewritten],
-        rewritten=rewritten,
-        duplicate_warning=duplicate_warning,
+        name=result["name"],
+        location=result["location"],
+        formats=result["formats"],
+        rewritten=result["rewritten"],
+        duplicate_warning=result["duplicate_warning"],
     )
 
 

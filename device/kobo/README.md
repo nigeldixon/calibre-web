@@ -2,38 +2,48 @@
 
 These files turn the server endpoint into a one-tap action on the device.
 
+By default the launcher asks for the chapter name with a native NickelDBus
+line-edit dialog and posts it directly to the chapter API. The older modal
+browser form is kept in reserve and can be enabled with `--browser`.
+
 The launcher does **not** call any hypothesis-specific server code. It only:
 
 1. Reads `api_endpoint=` from `.kobo/Kobo/Kobo eReader.conf` to get the calibre-web host and Kobo auth token.
 2. Reads the current book from `.kobo/KoboReader.sqlite` (`ContentID` = Calibre UUID, `Title`, `ChapterIDBookmarked`).
 3. Reads the fresh book UUID and page state recorded by the page tracker, instead of relying on Kobo's stale current-book/bookmark fields.
 4. Checks with calibre-web that the UUID is served by this library.
-5. Opens a **modal** Nickel browser at:
+5. Shows a native **Add chapter mark** dialog with one textbox. Selected text is
+   used as a placeholder hint; NickelDBus cannot preset a line-edit value.
+6. POSTs `name` and the invisible current `location` to:
 
    ```
-   /kobo/<token>/chapters/<uuid>?location=<current chapter>&client=<session>
+   /kobo/<token>/chapters/<uuid>/api
    ```
-6. Waits for the form to report a successful save, then adds an additive
-   `ContentType=899` TOC row to `KoboReader.sqlite`. The new row is cloned from
-   an existing chapter row so Nickel gets the same native fields it would have
-   imported from the book. The book row is deliberately left untouched: writing
-   its `ChapterIDBookmarked` makes Nickel leave the open book and return to the
+
+7. Adds an additive `ContentType=899` TOC row to `KoboReader.sqlite` only when
+   the API reports a successful save. The new row is cloned from an existing
+   chapter row so Nickel gets the same native fields it would have imported from
+   the book. The book row is deliberately left untouched: writing its
+   `ChapterIDBookmarked` makes Nickel leave the open book and return to the
    cover. The downloaded file is also unchanged. Nickel does not reload cached
    chapter labels while the book is open, so the reader list updates straight
    away and the header catches up on reopen/sync.
 
-The form shows the book's cover, author, series, publisher, language, formats, and its current table of contents under the fields. The chapter name starts empty (device book titles are not useful chapter names); the current location is prefilled. If that location already has a chapter, the form warns that Nickel only displays the latest mark there.
+The browser fallback still opens `/kobo/<token>/chapters/<uuid>` with the name
+and location prefilled. Its form shows the book's cover, author, series,
+publisher, language, formats, and current table of contents, and warns when a
+location already has a chapter because Nickel only displays the latest mark.
 
 ## Prerequisites
 
 | Component | Why |
 |---|---|
 | NickelMenu | Adds the menu entry. Install `KoboRoot.tgz` into `.kobo/` and reboot. |
-| NickelDBus | Provides `qndb` with `bwmOpenBrowser` and `rvPageChanged`. Install `KoboRoot.tgz` into `.kobo/` and reboot. |
+| NickelDBus | Provides `qndb` with `dlgConfirmCreate`/`dlgConfirmTextInput` and `rvPageChanged`. The browser fallback also needs `bwmOpenBrowser`. Install `KoboRoot.tgz` into `.kobo/` and reboot. |
 | Bundled `sqlite3-armv7` | Statically linked SQLite CLI used to read the current book. Stock Kobo firmware has no `sqlite3` command; no extra install is needed. |
 | calibre-web Kobo sync | The `api_endpoint=` line must already point at calibre-web. Generate it from **Profile → Kobo Sync Token → Create/View**. |
 | Book must be synced from calibre-web | Synced books have `ContentID` equal to the Calibre UUID. USB-sideloaded books have a path there and cannot be used with this endpoint. |
-| `wget` | Used for the server-side allow-list check and for polling the save result. If unavailable, the launcher opens the form directly, but the local TOC row cannot be added until the next sync. |
+| `wget` | Used for the server-side allow-list check and for posting the native dialog result. BusyBox builds without `--post-data` fall back to a GET request to the same API. The browser fallback also uses `wget` to poll the result marker. |
 
 ## Install the complete package
 
@@ -65,15 +75,17 @@ A `KoboRoot.tgz` overwrites the files it contains. Runtime files such as `debug.
 
 The default config keeps the menu minimal:
 
-- Reader overflow menu → **Add chapter mark**
-- Browser menu → **Quit** (needed on firmware 4.23+ to leave the browser)
+- Reader overflow menu → **Add chapter mark** (native dialog)
+- Selection menu → **Add chapter mark** (native dialog with selected text as a hint)
 
-NickelMenu configuration is static, so an item cannot be hidden per book. Instead, **Add chapter mark** asks calibre-web whether the current UUID is served. If it is not, the launcher shows a toast and does not open the browser, which is the practical equivalent of hiding the action for unserved books.
+NickelMenu configuration is static, so an item cannot be hidden per book. Instead, **Add chapter mark** asks calibre-web whether the current UUID is served. If it is not, the launcher shows a toast and does not show the dialog, which is the practical equivalent of hiding the action for unserved books.
 
-Diagnostic entries are present but commented out in `.adds/nm/calibre-web-chapters`. Uncomment and reboot to use them:
+Diagnostic and fallback entries are present but commented out in `.adds/nm/calibre-web-chapters`. Uncomment and reboot to use them:
 
 - Add chapter mark from the main menu (uses the most recently read book).
-- Add chapter debug / reader debug (write `debug.txt` without opening the browser).
+- Add chapter in browser mode from the reader or selection menu.
+- Add chapter debug / reader debug (write `debug.txt` without showing a dialog).
+- Browser menu → **Quit** (needed on firmware 4.23+ to leave the browser).
 - Start chapter tracker (normally unnecessary; the init script starts it at boot).
 - Reload page tracker (useful after copying a new `track_page.sh`).
 
@@ -106,10 +118,15 @@ Then safely eject and reboot so NickelMenu and the init script pick up any confi
 
 1. Open the book you want to mark in Nickel. The tracker starts automatically at boot.
 2. Read to the place you want to mark. The tracker records page changes while the book is open.
-3. Tap the reader menu → **Add chapter mark**. Alternatively, select text and use the selection menu → **Add chapter mark** to prefill the chapter name with that text.
-4. The modal browser opens with one textbox for the chapter name. The location is carried over invisibly from the current reader page (or from Kobo's bookmark when no tracker state is available).
-5. Change the chapter name if needed, then press **Save chapter**. The launcher detects the save and adds the chapter to the reader's table of contents immediately; the header catches up when you reopen the book or sync. The result page is fire-and-forget: tap the modal browser's own Close control when you are done.
+3. Tap the reader menu → **Add chapter mark**. Alternatively, select text and use the selection menu → **Add chapter mark** to show that text as a hint in the dialog.
+4. Type the chapter name and press **Save**. The current location is carried over invisibly from the reader page (or from Kobo's bookmark when no tracker state is available). Pressing **Cancel** does nothing.
+5. The launcher posts the name and location to calibre-web, then adds the chapter to the reader's table of contents immediately; the header catches up when you reopen the book or sync. No browser is opened.
 6. Run **Sync** on the device. Nickel uses a two-step entitlement exchange for rewritten books: the book may briefly disappear on the first pass, then it is fetched again on the immediately following sync pass and becomes the durable copy of the same chapter mark.
+
+To use the older form instead, uncomment the browser menu entry, reboot, and
+invoke `add_chapter.sh --browser`. It opens the modal browser with one textbox
+and a prefilled name/location; press **Save chapter**, then use the modal
+browser's own Close control when the fire-and-forget result page appears.
 
 ## Verify device-side detection
 
@@ -156,7 +173,8 @@ The launcher and tracker logic can be exercised on a development machine with st
 | `KOBO_READER_DB` | `/mnt/onboard/.kobo/KoboReader.sqlite` |
 | `KOBO_SQLITE` | bundled `sqlite3-armv7`, then any system `sqlite3` |
 | `KOBO_SQLITE_SYSTEM_PATHS` | `/usr/bin/sqlite3 /usr/local/bin/sqlite3` |
-| `KOBO_RESULT_ATTEMPTS` | `150` polls for a successful form save |
+| `KOBO_DIALOG_TIMEOUT` | `600000` ms wait for the native dialog response |
+| `KOBO_RESULT_ATTEMPTS` | `150` polls for a successful browser form save |
 | `KOBO_RESULT_INTERVAL` | `2` seconds between result polls |
 | `KOBO_TRACKER_SLEEP` | `2` seconds between signal subscriptions |
 | `KOBO_PACKAGE_OUTPUT` | `device/kobo/KoboRoot.tgz` |
@@ -178,13 +196,14 @@ The script downloads the pinned SQLite amalgamation, patches out static-glibc `p
 - Nickel does not write the reading position to `KoboReader.sqlite` on page turns. The page tracker fills that gap using NickelDBus `rvPageChanged`.
 - On firmware 4.46, `___NumPages` is `-1`; the tracker therefore uses page-number resets for KEPUB chapter detection. Backwards jumps or very short chapters can leave the estimate wrong. The form intentionally does not expose a location override; reopen the book at the intended page and run **Add chapter mark** again if the estimate is wrong.
 - If no fresh tracker state exists, the launcher falls back to its old `ReadStatus`/`DateLastRead` query and to `ChapterIDBookmarked`, both of which may be stale.
-- The launcher's server check uses `GET /kobo/<token>/chapters/<uuid>?check=1`, which returns `{"served": true}` or `{"served": false}` without opening the form. If the check says the book is not served, sync that book from calibre-web first.
-- A successful form save writes a one-shot, session-scoped marker on the server. The launcher reads it from `GET /kobo/<token>/chapters/<uuid>/result?client=<session>` and then removes it, so a later launch cannot replay a stale mark.
+- The launcher's server check uses `GET /kobo/<token>/chapters/<uuid>?check=1`, which returns `{"served": true}` or `{"served": false}` without opening a dialog or form. If the check says the book is not served, sync that book from calibre-web first.
+- The native flow posts to `GET/POST /kobo/<token>/chapters/<uuid>/api`, which returns line-oriented `saved=1`, `name=...`, `location=...` or `saved=0`, `error=...`. The launcher uses the server-normalized name and location for the local TOC row.
+- In browser fallback mode, a successful form save writes a one-shot, session-scoped marker on the server. The launcher reads it from `GET /kobo/<token>/chapters/<uuid>/result?client=<session>` and then removes it, so a later launch cannot replay a stale mark.
 - The local TOC row is cloned from an existing native chapter row and points at the existing chapter via `ChapterIDBookmarked`; it never rewrites or replaces the downloaded EPUB/KEPUB. When the target already has a native TOC row, that row is updated in place with the new title and moved to the end, matching what Nickel does when it reimports the rewritten book. Invented `ContentID` suffixes are avoided because Nickel can fail to open documents through them. Rows left by older launcher versions with an empty `___UserID` are removed for the current book. If the local update fails, the server-side TOC rewrite still converges on the next sync.
 - Nickel caches chapter labels while a book is open, so changing `KoboReader.sqlite` updates the reader's chapter list but not the header text until the book is reopened or Nickel reimports the file. The launcher deliberately does not close the reader or force a rescan.
 - `ChapterIDBookmarked` is Kobo-generated and often looks like `OEBPS/Text/chapter1.xhtml#kobo.1.1`. The matching TOC row uses `uuid!OEBPS!Text/chapter1.xhtml-1`; path separators after the OPF directory are preserved, and only the trailing number is the TOC depth. The server strips `#kobo.*` / `#point(...)` fragments, so the chapter target is the clean path.
-- The chapter-name textbox is empty unless the selection menu was used; selected text is only a starting value, not the final TOC label.
-- The modal browser needs Wi-Fi. Opening a URL normally makes Nickel connect automatically.
-- Nickel's embedded browser does not allow a page to close itself with `window.close()`, and NickelDBus has no close-browser method. The result page therefore has no auto-close, in-page Close, or Back to form control; use the modal browser's own Close button.
+- The native dialog textbox starts empty. Selected text from the selection menu is only a placeholder hint; NickelDBus exposes no method to prefill a line-edit value, so the text must be typed.
+- Both flows need Wi-Fi for the server check and save; opening the browser URL normally makes Nickel connect automatically.
+- Nickel's embedded browser does not allow a page to close itself with `window.close()`, and NickelDBus has no close-browser method. The browser fallback result page therefore has no auto-close, in-page Close, or Back to form control; use the modal browser's own Close button.
 - If the bundled ARM binary cannot execute on a device, the launcher falls back to any system `sqlite3` or Python `sqlite3` module available.
 - If NickelDBus is not installed, the menu item shows a toast and writes to `last-error.log`; nothing is written to the book.

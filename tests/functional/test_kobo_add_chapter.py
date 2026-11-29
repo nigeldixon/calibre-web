@@ -900,3 +900,83 @@ def test_device_result_json_and_invalid_client(monkeypatch, tmp_path):
         f"/kobo/{token}/chapters/chapter-book-uuid/result"
         "?client=bad%2Fclient")
     assert invalid.get_data(as_text=True) == "saved=0\n"
+
+
+def test_chapter_api_post_success_rewrites_toc_and_returns_plain_text(monkeypatch, tmp_path):
+    application, token, path, book, db_state = _prepare(monkeypatch, tmp_path)
+    client = application.test_client()
+
+    response = client.post(
+        f"/kobo/{token}/chapters/chapter-book-uuid/api",
+        data={
+            "name": "API mark",
+            "location": "chapter1.xhtml",
+            "client": "device-session-api",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["Content-Type"].startswith("text/plain")
+    assert response.get_data(as_text=True) == (
+        "saved=1\nname=API mark\nlocation=chapter1.xhtml\n")
+
+    with zipfile.ZipFile(path) as epub:
+        ncx = etree.fromstring(
+            epub.read("OEBPS/toc.ncx"), parser=kobo.epub_chapters._safe_parser)
+    labels = ncx.xpath(
+        '//ncx:navPoint/ncx:navLabel/ncx:text/text()',
+        namespaces=kobo.epub_chapters.NCX_NSMAP)
+    assert labels == ["Chapter 1", "API mark"]
+    assert db_state["commits"] == 1
+    assert book.data[0].uncompressed_size == os.path.getsize(path)
+
+
+def test_chapter_api_get_fallback_success(monkeypatch, tmp_path):
+    application, token, path, _, db_state = _prepare(monkeypatch, tmp_path)
+    client = application.test_client()
+
+    response = client.get(
+        f"/kobo/{token}/chapters/chapter-book-uuid/api"
+        "?name=Fallback+mark&location=chapter1.xhtml&client=device-session-get")
+
+    assert response.status_code == 200
+    assert response.headers["Content-Type"].startswith("text/plain")
+    assert response.get_data(as_text=True) == (
+        "saved=1\nname=Fallback mark\nlocation=chapter1.xhtml\n")
+    assert _last_ncx_src(path) == "chapter1.xhtml"
+    assert db_state["commits"] == 1
+
+
+def test_chapter_api_validation_failure_returns_error_and_does_not_rewrite(monkeypatch, tmp_path):
+    application, token, path, _, db_state = _prepare(monkeypatch, tmp_path)
+    original = path.read_bytes()
+    client = application.test_client()
+
+    response = client.post(
+        f"/kobo/{token}/chapters/chapter-book-uuid/api",
+        data={"name": "", "location": "chapter1.xhtml"},
+    )
+
+    assert response.status_code == 400
+    assert response.headers["Content-Type"].startswith("text/plain")
+    body = response.get_data(as_text=True)
+    assert body.startswith("saved=0\nerror=")
+    assert "Enter a chapter name" in body
+    assert path.read_bytes() == original
+    assert db_state["commits"] == 0
+
+
+def test_chapter_api_missing_book_returns_saved_zero_error(monkeypatch, tmp_path):
+    application, token, _, _, _ = _prepare(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        kobo.calibre_db, "get_book_by_uuid", lambda book_uuid: None)
+    client = application.test_client()
+
+    response = client.get(
+        f"/kobo/{token}/chapters/missing-book/api"
+        "?name=Test&location=chapter1.xhtml")
+
+    assert response.status_code == 404
+    assert response.headers["Content-Type"].startswith("text/plain")
+    assert response.get_data(as_text=True) == (
+        "saved=0\nerror=Book not found in this library.\n")
