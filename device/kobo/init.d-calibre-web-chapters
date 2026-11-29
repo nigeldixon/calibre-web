@@ -8,14 +8,18 @@
 # Short-Description: Track Kobo reader pages for calibre-web chapter marks
 ### END INIT INFO
 
-ADDON_DIR=/mnt/onboard/.adds/calibre-web-chapters
+ADDON_DIR=${KOBO_ADDON_DIR:-/mnt/onboard/.adds/calibre-web-chapters}
 TRACKER="$ADDON_DIR/track_page.sh"
-PIDFILE=/var/run/calibre-web-chapters.pid
+PIDFILE=${KOBO_TRACKER_INIT_PIDFILE:-/var/run/calibre-web-chapters.pid}
+
+# The tracker owns the PID validation/reaping logic so init.d and the NickelMenu
+# reload entry behave identically.
+export KOBO_ADDON_DIR="$ADDON_DIR"
+export KOBO_TRACKER_INIT_PIDFILE="$PIDFILE"
 
 running() {
-    [ -f "$PIDFILE" ] || return 1
-    pid=$(sed -n '1p' "$PIDFILE" 2>/dev/null)
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+    [ -x "$TRACKER" ] || return 1
+    "$TRACKER" --running >/dev/null 2>&1
 }
 
 start() {
@@ -26,7 +30,7 @@ start() {
     if running; then
         return 0
     fi
-    rm -f "$PIDFILE" 2>/dev/null || true
+    rm -f "$PIDFILE" "$ADDON_DIR/track_page.pid" 2>/dev/null || true
     if command -v start-stop-daemon >/dev/null 2>&1; then
         start-stop-daemon -S -b -q -m -p "$PIDFILE" -x "$TRACKER"
     else
@@ -36,22 +40,17 @@ start() {
 }
 
 stop() {
-    running || {
-        rm -f "$PIDFILE" 2>/dev/null || true
+    if [ ! -x "$TRACKER" ]; then
+        rm -f "$PIDFILE" "$ADDON_DIR/track_page.pid" 2>/dev/null || true
         return 0
-    }
-    if command -v start-stop-daemon >/dev/null 2>&1; then
-        start-stop-daemon -K -q -p "$PIDFILE"
-    else
-        kill "$pid" 2>/dev/null || true
     fi
-    rm -f "$PIDFILE" 2>/dev/null || true
+    "$TRACKER" --stop
 }
 
 case "${1:-}" in
     start)   start ;;
     stop)    stop ;;
-    restart) stop; start ;;
+    restart) stop && start ;;
     status)
         if running; then
             echo "calibre-web-chapters page tracker is running"

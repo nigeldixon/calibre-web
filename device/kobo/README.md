@@ -185,6 +185,8 @@ The launcher and tracker logic can be exercised on a development machine with st
 | `KOBO_RESULT_INTERVAL` | `2` seconds between result polls |
 | `KOBO_WGET_POST_SUPPORTED` | auto-detected from `wget --help` |
 | `KOBO_TRACKER_SLEEP` | `2` second idle backoff after a subscription with no events |
+| `KOBO_TRACKER_SUBSCRIBE_TIMEOUT` | `5000` ms qndb signal timeout, so restarts never wait on a blocked subscription |
+| `KOBO_TRACKER_STOP_TIMEOUT` | `8` seconds to wait for the old tracker before force-stopping it |
 | `KOBO_TRACKER_INIT_PIDFILE` | `/var/run/calibre-web-chapters.pid` |
 | `KOBO_ON_ANIMATOR_INIT` | `/etc/init.d/calibre-web-chapters` (boot hook test override) |
 | `KOBO_ON_ANIMATOR_PICKEL` | `/usr/local/Kobo/pickel` (boot hook test override) |

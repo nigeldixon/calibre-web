@@ -882,27 +882,135 @@ def test_tracker_reload_keeps_init_pidfile_in_sync(device):
     assert init_pidfile.read_text(encoding="utf-8").strip() == tracker_pid
 
 
-def test_tracker_reload_stops_tracker_named_by_init_pidfile(device):
-    old_tracker = subprocess.Popen(["sleep", "30"])
+def test_tracker_reload_stops_existing_tracker_before_starting_replacement(device):
+    old_tracker = subprocess.Popen(
+        ["sh", str(TRACKER)],
+        env=device.env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    addon_pidfile = device.addon / "track_page.pid"
     init_pidfile = Path(device.env["KOBO_TRACKER_INIT_PIDFILE"])
-    init_pidfile.write_text(f"{old_tracker.pid}\n", encoding="utf-8")
-    (device.addon / "track_page.pid").write_text("999998\n", encoding="utf-8")
-    device.env["KOBO_TRACKER_SLEEP"] = "30"
 
     try:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if addon_pidfile.exists():
+                pid_text = addon_pidfile.read_text(encoding="utf-8").strip()
+                if pid_text.isdigit():
+                    break
+            if old_tracker.poll() is not None:
+                pytest.fail(f"old tracker exited early: {old_tracker.stderr.read()!r}")
+            time.sleep(0.02)
+        else:
+            pytest.fail("old tracker never wrote its PID file")
+
+        old_pid = int(pid_text)
+        assert old_pid == old_tracker.pid
+        init_pidfile.write_text(f"{old_pid}\n", encoding="utf-8")
+        device.env["KOBO_TRACKER_SLEEP"] = "30"
+
         with pytest.raises(subprocess.TimeoutExpired):
-            run_tracker(device, "--restart", timeout=2)
+            run_tracker(device, "--restart", timeout=10)
         assert old_tracker.poll() is not None
 
-        tracker_pid = (device.addon / "track_page.pid").read_text(
-            encoding="utf-8").strip()
-        assert tracker_pid.isdigit()
-        assert int(tracker_pid) != old_tracker.pid
-        assert init_pidfile.read_text(encoding="utf-8").strip() == tracker_pid
+        new_pid = addon_pidfile.read_text(encoding="utf-8").strip()
+        assert new_pid.isdigit()
+        assert int(new_pid) != old_pid
+        assert init_pidfile.read_text(encoding="utf-8").strip() == new_pid
     finally:
         if old_tracker.poll() is None:
             old_tracker.kill()
             old_tracker.wait()
+
+
+def test_tracker_subscription_is_time_bounded(device):
+    device.env["KOBO_TRACKER_SLEEP"] = "30"
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_tracker(device, timeout=1)
+
+    subscriptions = [
+        call for call in qndb_calls(device) if call[:1] == ["-s"]]
+    assert subscriptions
+    for call in subscriptions:
+        assert "-t" in call
+        assert call[call.index("-t") + 1] == "5000"
+
+
+def test_tracker_reload_ignores_unrelated_live_pid(device):
+    unrelated = subprocess.Popen(["sleep", "30"])
+    init_pidfile = Path(device.env["KOBO_TRACKER_INIT_PIDFILE"])
+    init_pidfile.write_text(f"{unrelated.pid}\n", encoding="utf-8")
+    device.env["KOBO_TRACKER_SLEEP"] = "30"
+
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            run_tracker(device, "--restart", timeout=10)
+        assert unrelated.poll() is None
+
+        tracker_pid = (device.addon / "track_page.pid").read_text(
+            encoding="utf-8").strip()
+        assert tracker_pid.isdigit()
+        assert int(tracker_pid) != unrelated.pid
+        assert init_pidfile.read_text(encoding="utf-8").strip() == tracker_pid
+    finally:
+        if unrelated.poll() is None:
+            unrelated.kill()
+            unrelated.wait()
+
+
+def test_init_script_restart_waits_for_old_tracker(device):
+    # init.d starts the installed, executable copy rather than the source file.
+    installed_tracker = device.addon / "track_page.sh"
+    shutil.copy2(TRACKER, installed_tracker)
+    installed_tracker.chmod(0o755)
+    old_tracker = subprocess.Popen(
+        ["sh", str(installed_tracker)],
+        env=device.env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    addon_pidfile = device.addon / "track_page.pid"
+    init_pidfile = Path(device.env["KOBO_TRACKER_INIT_PIDFILE"])
+
+    try:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if init_pidfile.exists() and init_pidfile.read_text(encoding="utf-8").strip().isdigit():
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("old tracker never wrote its PID file")
+        old_pid = old_tracker.pid
+
+        result = subprocess.run(
+            ["sh", str(INIT_SCRIPT), "restart"],
+            env=device.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert old_tracker.poll() is not None
+
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if addon_pidfile.exists():
+                new_pid = addon_pidfile.read_text(encoding="utf-8").strip()
+                if new_pid.isdigit() and int(new_pid) != old_pid:
+                    break
+            time.sleep(0.02)
+        else:
+            pytest.fail("replacement tracker never wrote its PID file")
+        assert init_pidfile.read_text(encoding="utf-8").strip() == new_pid
+    finally:
+        if old_tracker.poll() is None:
+            old_tracker.kill()
+            old_tracker.wait()
+        run_tracker(device, "--stop", timeout=5)
 
 
 def test_launcher_stops_when_server_does_not_serve_book(device):

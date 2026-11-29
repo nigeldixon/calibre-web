@@ -16,7 +16,12 @@ STATE="$ADDON_DIR/page-state.txt"
 PIDFILE="$ADDON_DIR/track_page.pid"
 INIT_PIDFILE=${KOBO_TRACKER_INIT_PIDFILE:-/var/run/calibre-web-chapters.pid}
 LOG="$ADDON_DIR/tracker.log"
+VIEW_OUTPUT="$ADDON_DIR/tracker-view.tmp"
 SLEEP_SECONDS="${KOBO_TRACKER_SLEEP:-2}"
+# Bound the blocking qndb subscription so a restart can always reap the old
+# tracker; qndb's -t value is in milliseconds.
+SUBSCRIBE_TIMEOUT_MS="${KOBO_TRACKER_SUBSCRIBE_TIMEOUT:-5000}"
+STOP_TIMEOUT="${KOBO_TRACKER_STOP_TIMEOUT:-8}"
 SQLITE_BIN=
 SQLITE_PYTHON=
 PYTHON_SQLITE_CODE='import sqlite3, sys
@@ -184,21 +189,92 @@ remove_pidfiles() {
     rm -f "$PIDFILE" "$INIT_PIDFILE" 2>/dev/null || true
 }
 
-stop_existing_tracker() {
-    for pid_file in "$PIDFILE" "$INIT_PIDFILE"; do
-        old_pid=$(pid_from_file "$pid_file") || continue
-        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
-            kill "$old_pid" 2>/dev/null || true
-            sleep 1
-        fi
+pid_is_alive() {
+    old_pid=$1
+    kill -0 "$old_pid" 2>/dev/null || return 1
+    # A child that has already exited but has not been reaped by its parent is
+    # still visible to kill -0. Treat zombies as stopped so a reload cannot be
+    # blocked waiting for init to reap the old tracker.
+    stat_file="/proc/$old_pid/stat"
+    if [ -r "$stat_file" ]; then
+        state=$(sed -n 's/^.*) \([A-Z]\) .*/\1/p' "$stat_file" 2>/dev/null)
+        [ "$state" = 'Z' ] && return 1
+    fi
+    return 0
+}
+
+pid_is_tracker() {
+    old_pid=$1
+    case "$old_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    # init.d writes $! to its PID file just after launching this script. Do
+    # not mistake that self-reference for a second running tracker.
+    [ "$old_pid" = "$$" ] && return 1
+    pid_is_alive "$old_pid" || return 1
+
+    # Never signal a recycled PID. If /proc is unavailable, fall back to the
+    # PID file alone, which is the best information the device can provide.
+    if [ -r "/proc/$old_pid/cmdline" ]; then
+        cmdline=$(tr '\000' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null) || return 0
+        case "$cmdline" in
+            *track_page.sh*) ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+kill_children() {
+    children_file="/proc/$1/task/$1/children"
+    [ -r "$children_file" ] || return 0
+    # Legacy trackers defer SIGTERM until a foreground sleep/qndb exits;
+    # nudging their children lets the pending trap run.
+    for child_pid in $(cat "$children_file" 2>/dev/null); do
+        kill "$child_pid" 2>/dev/null || true
     done
+}
+
+stop_pidfile() {
+    pid_file=$1
+    old_pid=$(pid_from_file "$pid_file") || return 0
+    [ -n "$old_pid" ] || return 0
+    [ "$old_pid" = "$$" ] && return 0
+    pid_is_tracker "$old_pid" || return 0
+
+    kill "$old_pid" 2>/dev/null || true
+    remaining=$STOP_TIMEOUT
+    while [ "$remaining" -gt 0 ] && pid_is_alive "$old_pid"; do
+        kill_children "$old_pid"
+        sleep 1
+        remaining=$((remaining - 1))
+    done
+    if pid_is_alive "$old_pid"; then
+        log "force-stopping tracker $old_pid"
+        kill -KILL "$old_pid" 2>/dev/null || true
+        sleep 1
+        if pid_is_alive "$old_pid"; then
+            log "tracker $old_pid did not stop"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+stop_existing_tracker() {
+    result=0
+    for pid_file in "$PIDFILE" "$INIT_PIDFILE"; do
+        stop_pidfile "$pid_file" || result=1
+    done
+    [ "$result" -eq 0 ] || return 1
     remove_pidfiles
+    return 0
 }
 
 tracker_is_running() {
     for pid_file in "$PIDFILE" "$INIT_PIDFILE"; do
         old_pid=$(pid_from_file "$pid_file") || continue
-        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+        if pid_is_tracker "$old_pid"; then
             return 0
         fi
     done
@@ -214,10 +290,25 @@ write_pidfiles() {
 
 MODE=${1:-}
 
+case "$MODE" in
+    --running)
+        if tracker_is_running; then
+            exit 0
+        fi
+        exit 1
+        ;;
+    --stop)
+        stop_existing_tracker
+        exit $?
+        ;;
+esac
+
 # The menu reload entry makes script iterations quick: copy the new file over
 # USB, then tap Reload page tracker instead of rebooting.
 if [ "$MODE" = "--restart" ]; then
-    stop_existing_tracker
+    # Do not start the replacement until the old shell has actually exited;
+    # its EXIT trap must not delete the new tracker's PID files.
+    stop_existing_tracker || exit 1
 fi
 
 # A second copy (for example from the manual menu entry) must not create two
@@ -226,7 +317,20 @@ if tracker_is_running; then
     exit 0
 fi
 write_pidfiles
-trap 'remove_pidfiles' EXIT INT TERM
+# Run blocking children in the background and wait for them so INT/TERM traps
+# run immediately. A foreground sleep/qndb would defer the trap until it exits.
+current_child=
+cleanup() {
+    if [ -n "$current_child" ]; then
+        kill "$current_child" 2>/dev/null || true
+    fi
+    remove_pidfiles
+}
+# This is a daemon started from a short-lived init/menu shell; ignore the
+# SIGHUP that shell sends when it exits.
+trap '' HUP
+trap cleanup EXIT
+trap 'cleanup; exit 0' INT TERM
 
 view=$(state_value view)
 page=$(state_value page)
@@ -249,14 +353,21 @@ log "page tracker started"
 # called. Call it before every subscription so a NickelDBus restart cannot
 # leave the tracker permanently deaf.
 while :; do
-    current_view=$("$QNDB" -m ndbCurrentView 2>>"$LOG" | head -n 1)
+    "$QNDB" -m ndbCurrentView > "$VIEW_OUTPUT" 2>>"$LOG" &
+    current_child=$!
+    wait "$current_child" 2>/dev/null || true
+    current_child=
+    current_view=$(sed -n '1p' "$VIEW_OUTPUT" 2>/dev/null)
     handle_view "$current_view"
 
     # Do not pipe into the read loop: POSIX shells run pipeline elements in
     # subshells, which would discard the reset counter after each event.
     events="$ADDON_DIR/tracker-events.tmp"
     had_event=0
-    if "$QNDB" -s rvPageChanged -s ndbViewChanged > "$events" 2>>"$LOG"; then
+    "$QNDB" -s rvPageChanged -s ndbViewChanged -t "$SUBSCRIBE_TIMEOUT_MS" \
+        > "$events" 2>>"$LOG" &
+    current_child=$!
+    if wait "$current_child"; then
         while IFS= read -r event; do
             case "$event" in
                 'rvPageChanged '*)
@@ -270,12 +381,16 @@ while :; do
             esac
         done < "$events"
     fi
+    current_child=
     rm -f "$events" 2>/dev/null || true
 
     # qndb exits as soon as it sees a signal. Resubscribe immediately so a
     # page turn or view change during the old fixed sleep is not lost. Sleep
     # only when nothing was delivered, which also backoffs failed subscriptions.
     if [ "$had_event" -eq 0 ]; then
-        sleep "$SLEEP_SECONDS"
+        sleep "$SLEEP_SECONDS" &
+        current_child=$!
+        wait "$current_child" 2>/dev/null || true
+        current_child=
     fi
 done
