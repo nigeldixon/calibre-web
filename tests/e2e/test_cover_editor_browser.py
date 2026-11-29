@@ -345,6 +345,12 @@ def test_kobo_chapter_form_saves_toc_entry(page: Page, live_server):
         expect(page.locator(".hint")).to_contain_text(
             "Marking the current reader location: chapter1.xhtml")
 
+        for row in page.locator(".toc-list li").all():
+            label_box = row.locator(".toc-label").bounding_box()
+            href_box = row.locator(".toc-href").bounding_box()
+            assert label_box is not None and href_box is not None
+            assert abs(label_box["y"] - href_box["y"]) < 8
+
         page.locator("#name").fill("Playwright chapter")
         page.get_by_role("button", name="Save chapter").click()
 

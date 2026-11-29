@@ -364,6 +364,7 @@ def test_chapter_form_shows_book_details_cover_existing_toc_and_warning(monkeypa
     assert "Test Series #2" in body
     assert "Test Publisher" in body
     assert "image.jpg" in body
+    assert body.index('class="cover"') < body.index('class="book-meta"')
     assert "Existing chapters" in body
     assert "Chapter 1" in body
     assert "Prior mark" in body
