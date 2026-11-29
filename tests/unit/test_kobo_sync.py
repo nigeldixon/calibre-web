@@ -604,6 +604,123 @@ def test_metadata_only_edit_sends_changed_product_metadata_without_entitlement(m
     assert token.books_last_modified == datetime(2024, 1, 2)
 
 
+def test_sync_cursor_uses_last_changed_row_not_appended_pending_book(
+        monkeypatch, app):
+    app.wsgi_app.is_proxied = True
+    token = SimpleNamespace(
+        books_last_modified=datetime(2024, 1, 1),
+        books_last_created=datetime(2024, 1, 1),
+        books_last_id=-1,
+        reading_state_last_modified=datetime(2024, 1, 1),
+    )
+    monkeypatch.setattr(
+        kobo,
+        "SyncToken",
+        SimpleNamespace(SyncToken=SimpleNamespace(from_headers=lambda headers: token)),
+    )
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(
+        role_download=lambda: True,
+        id=7,
+        kobo_only_shelves_sync=False,
+        name="tester",
+    ))
+    monkeypatch.setattr(
+        kobo.config, "config_kepubifypath", False, raising=False)
+    monkeypatch.setattr(kobo, "pending_redownload_device_key", lambda: "device")
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "pending_redownload_ids", lambda key: {500})
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "consume_pending_redownload",
+        lambda book_id, device_key=None: None)
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "mark_pending_redownload",
+        lambda book_id, device_key=None: None)
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "add_synced_books", lambda book_id: None)
+    monkeypatch.setattr(kobo, "book_binary_changed_with_edit", lambda book: False)
+    monkeypatch.setattr(
+        kobo, "book_binary_changed_since", lambda book, timestamp: False)
+    monkeypatch.setattr(
+        kobo, "get_download_url_for_book", lambda *args, **kwargs: "download-url")
+    monkeypatch.setattr(kobo, "get_or_create_reading_state", lambda book_id: SimpleNamespace(
+        last_modified=datetime(2024, 1, 1)))
+    monkeypatch.setattr(kobo, "get_metadata", lambda book: {
+        "Title": book.uuid,
+        "RevisionId": book.uuid,
+    })
+    monkeypatch.setattr(kobo, "sync_shelves", lambda *args, **kwargs: None)
+    monkeypatch.setattr(kobo, "generate_sync_response", lambda *args, **kwargs: "sync")
+
+    def make_book(book_id, modified):
+        return SimpleNamespace(
+            id=book_id,
+            uuid="uuid-{}".format(book_id),
+            timestamp=datetime(2024, 1, 1),
+            last_modified=modified,
+            path="Author/Book",
+            data=[SimpleNamespace(name="book", format="EPUB", uncompressed_size=5)],
+        )
+
+    rows = [
+        SimpleNamespace(
+            Books=make_book(book_id, datetime(2024, 1, 2)),
+            is_archived=False,
+            last_modified=None,
+            date_added=None,
+        )
+        for book_id in (10, 20)
+    ]
+    pending_book = make_book(500, datetime(2024, 1, 1))
+    books_model = SimpleNamespace(
+        id=column("books.id"),
+        timestamp=column("books.timestamp"),
+        last_modified=column("books.last_modified"),
+    )
+    reading_state_model = SimpleNamespace(
+        book_id=column("reading.book_id"),
+        user_id=column("reading.user_id"),
+        last_modified=column("reading.last_modified"),
+    )
+
+    def session_query(*args, **kwargs):
+        if args and args[0] is reading_state_model:
+            return RecordingQuery()
+        if len(args) == 1 and args[0] is books_model:
+            return RecordingQuery(rows=[pending_book])
+        return RecordingQuery(rows=rows, count=len(rows))
+
+    monkeypatch.setattr(kobo, "db", SimpleNamespace(
+        Books=books_model,
+        Data=SimpleNamespace(format=column("books.format")),
+    ))
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        reconnect_db=lambda *args, **kwargs: None,
+        session=SimpleNamespace(query=session_query),
+        common_filters=lambda **kwargs: column("common_filter"),
+    ))
+    monkeypatch.setattr(kobo, "ub", SimpleNamespace(
+        app_DB_path="app.db",
+        session=SimpleNamespace(query=lambda *args, **kwargs: RecordingQuery()),
+        ArchivedBook=SimpleNamespace(
+            book_id=column("archived.book_id"),
+            user_id=column("archived.user_id"),
+            last_modified=column("archived.last_modified"),
+            is_archived=column("archived.is_archived"),
+        ),
+        KoboReadingState=reading_state_model,
+    ))
+
+    with app.test_request_context("/kobo/token/v1/library/sync"):
+        result = _unwrap(kobo.HandleSyncRequest)()
+
+    assert result == "sync"
+    # The device cursor must stay at the last row of the ordered changed page.
+    # Using the appended pending book's higher id would skip ids 10 and 20 on
+    # the next sync now that the modification cursor has advanced.
+    assert token.books_last_id == 20
+    assert token.books_last_modified == datetime(2024, 1, 2)
+
+
 @pytest.mark.parametrize("pending_already_selected", [True, False], ids=["selected", "appended"])
 @pytest.mark.parametrize("book_timestamp", [
     datetime(2024, 1, 10), None], ids=["timestamp", "no-timestamp"])

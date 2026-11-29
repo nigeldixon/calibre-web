@@ -280,6 +280,10 @@ def HandleSyncRequest():
 
     reading_states_in_new_entitlements = []
     books = changed_entries.limit(SYNC_ITEM_LIMIT).all()
+    # The cursor must come from the last row of this ordered page. Pending
+    # re-downloads are appended below with their own timestamps, so taking the
+    # maximum id over the combined list could skip books later in the page.
+    books_last_id = books[-1].Books.id if books else -1
 
     # A rewritten book is offered as Preview first so Nickel drops the old
     # download. The next request must send it as New so Nickel fetches the
@@ -297,7 +301,6 @@ def HandleSyncRequest():
                     date_added=pending_book.timestamp,
                 ))
 
-    books_last_id = max(row.Books.id for row in books) if books else -1
     log.debug("Books to Sync: {}".format(len(books)))
     cont_sync = False
     for book in books:
