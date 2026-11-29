@@ -14,12 +14,13 @@ The launcher does **not** call any hypothesis-specific server code. It only:
    /kobo/<token>/chapters/<uuid>?location=<current chapter>&client=<session>
    ```
 6. Waits for the form to report a successful save, then adds an additive
-   `ContentType=899` TOC row to `KoboReader.sqlite` and points the book's
-   `ChapterIDBookmarked` at it. The new row is cloned from an existing chapter
-   row so Nickel gets the same native fields it would have imported from the
-   book. The downloaded book file is not changed. Nickel does not reload its
-   cached chapter labels while the book is open, so the reader list updates
-   straight away and the header catches up on reopen/sync.
+   `ContentType=899` TOC row to `KoboReader.sqlite`. The new row is cloned from
+   an existing chapter row so Nickel gets the same native fields it would have
+   imported from the book. The book row is deliberately left untouched: writing
+   its `ChapterIDBookmarked` makes Nickel leave the open book and return to the
+   cover. The downloaded file is also unchanged. Nickel does not reload cached
+   chapter labels while the book is open, so the reader list updates straight
+   away and the header catches up on reopen/sync.
 
 The form shows the book's cover, author, series, publisher, language, formats, and its current table of contents under the fields. The chapter name starts empty (device book titles are not useful chapter names); the current location is prefilled. If that location already has a chapter, the form warns that Nickel only displays the latest mark there.
 
@@ -182,7 +183,7 @@ The script downloads the pinned SQLite amalgamation, patches out static-glibc `p
 - A successful form save writes a one-shot, session-scoped marker on the server. The launcher reads it from `GET /kobo/<token>/chapters/<uuid>/result?client=<session>` and then removes it, so a later launch cannot replay a stale mark.
 - The local TOC row is additive: it is cloned from an existing chapter row, points at the existing chapter via `ChapterIDBookmarked`, and never rewrites or replaces the downloaded EPUB/KEPUB. If the local insert fails, the server-side TOC rewrite still converges on the next sync.
 - Nickel caches chapter labels while a book is open, so changing `KoboReader.sqlite` updates the reader's chapter list but not the header text until the book is reopened or Nickel reimports the file. The launcher deliberately does not close the reader or force a rescan.
-- `ChapterIDBookmarked` is Kobo-generated and often looks like `OEBPS/Text/chapter1.xhtml#kobo.1.1`. TOC rows use the equivalent content ID `uuid!OEBPS!Text/chapter1.xhtml`; the launcher converts between the two when updating the reader header. The server strips `#kobo.*` / `#point(...)` fragments, so the chapter target is the clean path.
+- `ChapterIDBookmarked` is Kobo-generated and often looks like `OEBPS/Text/chapter1.xhtml#kobo.1.1`. TOC rows use the equivalent content ID `uuid!OEBPS!Text/chapter1.xhtml`; the launcher uses that relationship only to choose a matching template row. The server strips `#kobo.*` / `#point(...)` fragments, so the chapter target is the clean path.
 - The title used as `name` prefill is the device's book title; it is only a starting value, not a TOC label.
 - The modal browser needs Wi-Fi. Opening a URL normally makes Nickel connect automatically.
 - If the bundled ARM binary cannot execute on a device, the launcher falls back to any system `sqlite3` or Python `sqlite3` module available.

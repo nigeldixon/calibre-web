@@ -725,8 +725,10 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
             """
         )
         connection.execute(
-            "INSERT INTO content (ContentID, ContentType, ___UserID, NumShortcovers) "
-            "VALUES (?, '6', 'device-user', 2)", (DEFAULT_UUID,))
+            "INSERT INTO content (ContentID, ContentType, ___UserID, "
+            "NumShortcovers, ChapterIDBookmarked) "
+            "VALUES (?, '6', 'device-user', 2, 'OEBPS/chapter1.xhtml#kobo.1.1')",
+            (DEFAULT_UUID,))
         connection.execute(
             "INSERT INTO content (ContentID, ContentType, MimeType, ___UserID, "
             "VolumeIndex) VALUES (?, '899', 'application/x-kobo-epub+zip', "
@@ -752,7 +754,7 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
 
     toasts = [call[3] for call in qndb_calls(device)
               if call[:3] == ["-m", "mwcToast", "4000"]]
-    assert toasts[-1] == "Chapter mark added to reader"
+    assert toasts[-1] == "Chapter mark added; reopen to refresh header"
 
     writes = [call for call in sqlite_calls(device)
               if any("INSERT INTO content" in line for line in call)]
@@ -766,7 +768,7 @@ def test_launcher_adds_local_toc_row_after_successful_save(device):
             in sql)
     assert "INSERT INTO content SELECT * FROM cw_chapter_template;" in sql
     assert "NumShortcovers" not in sql
-    assert "ChapterIDBookmarked = 'OEBPS/chapter1.xhtml#kobo.1.1'" in sql
+    assert "ContentType = 6" not in sql
 
     with sqlite3.connect(device.db) as connection:
         connection.executescript(sql)
@@ -798,7 +800,7 @@ def test_launcher_does_not_write_database_when_save_incomplete(device):
     assert result.returncode == 0, result.stderr
     assert not any("INSERT INTO content" in line
                    for call in sqlite_calls(device) for line in call)
-    assert not any(call[3] == "Chapter mark added to reader"
+    assert not any(call[3] == "Chapter mark added; reopen to refresh header"
                    for call in qndb_calls(device))
 
 

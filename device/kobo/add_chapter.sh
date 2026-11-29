@@ -251,22 +251,6 @@ sql_quote() {
     printf '%s' "$1" | sed "s/'/''/g"
 }
 
-# Convert a Kobo content ID or bookmark into the reader's location format. The
-# book row stores "OEBPS/Text/chapter.xhtml#kobo.1.1", while TOC rows store the
-# corresponding content ID "uuid!OEBPS!Text/chapter.xhtml".
-bookmark_to_location() {
-    value=${1%%#*}
-    case "$value" in
-        *'!'*)
-            value=${value#*!}
-            printf '%s' "$value" | sed 's/!/\//g'
-            ;;
-        *)
-            printf '%s' "$value"
-            ;;
-    esac
-}
-
 new_client_id() {
     now=$(date '+%s' 2>/dev/null || printf 0)
     case "$now" in ''|*[!0-9]*) now=0 ;; esac
@@ -467,8 +451,6 @@ END {
     new_id_sql=$(sql_quote "$new_id")
     mime_sql=$(sql_quote "$mime")
     bookmark_sql=$(sql_quote "$bookmark")
-    header_target=$(bookmark_to_location "$bookmark")
-    header_sql=$(sql_quote "${header_target}#kobo.1.1")
     if [ "$kepub" = "1" ]; then
         adobe_sql=NULL
     else
@@ -481,7 +463,6 @@ CREATE TEMP TABLE cw_chapter_template AS SELECT * FROM content WHERE ContentID =
 UPDATE cw_chapter_template SET ContentID = '$new_id_sql', ContentType = 899, MimeType = '$mime_sql', BookID = '$uuid_sql', BookTitle = '$title_sql', Title = '$name_sql', adobe_location = $adobe_sql, VolumeIndex = $index_value, Depth = $depth, ChapterIDBookmarked = NULLIF('$bookmark_sql','');
 INSERT INTO content SELECT * FROM cw_chapter_template;
 DROP TABLE cw_chapter_template;
-UPDATE content SET ChapterIDBookmarked = '$header_sql' WHERE ContentID = '$uuid_sql' AND ContentType = 6;
 COMMIT;"
     execute_sql_write "$insert_sql" 2>>"$LOG"
 }
@@ -629,7 +610,7 @@ toast "Chapter form opened"
 if poll_chapter_result "$result_url"; then
     if insert_local_chapter "$uuid" "$title" \
             "$CHAPTER_SAVE_NAME" "$CHAPTER_SAVE_LOCATION"; then
-        toast "Chapter mark added to reader"
+        toast "Chapter mark added; reopen to refresh header"
     else
         log "Chapter was saved, but the local KoboReader.sqlite update failed"
         toast "Saved, but reader chapter list could not be updated"
