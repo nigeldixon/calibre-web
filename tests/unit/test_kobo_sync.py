@@ -553,7 +553,12 @@ def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch,
     monkeypatch.setattr(kobo.config, "config_kepubifypath", False, raising=False)
     monkeypatch.setattr(kobo, "get_download_url_for_book", lambda *args, **kwargs: "download-url")
     monkeypatch.setattr(kobo, "get_or_create_reading_state",
-                        lambda book_id: SimpleNamespace(last_modified=datetime.min))
+                        lambda book_id: SimpleNamespace(last_modified=datetime(2024, 2, 4)))
+    monkeypatch.setattr(
+        kobo,
+        "get_kobo_reading_state_response",
+        lambda book, state: {"Location": "42%"},
+    )
     monkeypatch.setattr(kobo, "get_metadata", lambda book: {
         "Title": "Rewritten Book",
         "RevisionId": book.uuid,
@@ -682,6 +687,11 @@ def test_binary_rewrite_sync_reloads_in_place_without_removing_book(monkeypatch,
     assert preview["BookEntitlement"]["IsRemoved"] is False
     assert preview["BookEntitlement"]["ActivePeriod"]["From"] == preview["BookEntitlement"]["Created"]
     assert preview["BookMetadata"]["Title"] == "Rewritten Book"
+    # The pending reading-state update must ride along with the Preview
+    # entitlement; it has already been excluded from ChangedReadingState.
+    assert preview["ReadingState"] == {"Location": "42%"}
+    assert all("ChangedReadingState" not in result for result in sync_results)
+    assert token.reading_state_last_modified == datetime(2024, 2, 4)
     # The device already knew the book before the rewrite, so only its
     # modification cursor is behind and the Preview/Full exchange is used.
     assert token.books_last_created == datetime(2024, 1, 10)

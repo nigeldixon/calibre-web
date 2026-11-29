@@ -1299,13 +1299,15 @@ def _preview_update_entitlement(entitlement):
     A bare ``ChangedEntitlement`` clears the Kobo's downloaded copy but does
     not fetch the new file. Sending ``Accessibility: Preview`` makes the next
     sync's ``NewEntitlement`` with ``Accessibility: Full`` trigger the fetch.
-    Those two messages must be in separate sync responses.
+    Those two messages must be in separate sync responses. The entitlement
+    keeps any pending ``ReadingState``; dropping it here would lose a device
+    reading-position update that has already been excluded from the separate
+    ``ChangedReadingState`` command.
     """
     preview = deepcopy(entitlement)
     preview_entitlement = preview.setdefault("BookEntitlement", {})
     preview_entitlement["Accessibility"] = "Preview"
     preview_entitlement["IsRemoved"] = False
-    preview.pop("ReadingState", None)
     return {"ChangedEntitlement": preview}
 
 
