@@ -101,6 +101,257 @@ def test_pending_redownload_helpers_ignore_missing_dependencies(monkeypatch):
     kobo_sync_status.consume_pending_redownload(42, "token-a:device-1")
 
 
+def test_continuation_token_is_scoped_to_device_and_request_token(monkeypatch):
+    engine = create_engine("sqlite://")
+    ub.Base.metadata.create_all(
+        engine, tables=[ub.KoboDeviceSyncState.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    monkeypatch.setattr(ub, "session", session)
+    monkeypatch.setattr(
+        kobo_sync_status, "current_user", SimpleNamespace(id=7))
+
+    assert kobo_sync_status.continuation_token("token-a:device-1", "request") == ""
+
+    kobo_sync_status.save_continuation_token(
+        "token-a:device-1", "request", "advanced-a")
+    kobo_sync_status.save_continuation_token(
+        "token-b:device-2", "request", "advanced-b")
+
+    assert kobo_sync_status.continuation_token(
+        "token-a:device-1", "request") == "advanced-a"
+    assert kobo_sync_status.continuation_token(
+        "token-b:device-2", "request") == "advanced-b"
+    assert kobo_sync_status.continuation_token(
+        "token-a:device-1", "other") == ""
+    assert kobo_sync_status.continuation_token("token-a:device-1", "") == ""
+
+    kobo_sync_status.clear_continuation_tokens("token-a:device-1")
+    assert kobo_sync_status.continuation_token(
+        "token-a:device-1", "request") == ""
+    assert kobo_sync_status.continuation_token(
+        "token-b:device-2", "request") == "advanced-b"
+    session.remove()
+
+
+def test_save_continuation_token_updates_existing_row(monkeypatch):
+    engine = create_engine("sqlite://")
+    ub.Base.metadata.create_all(
+        engine, tables=[ub.KoboDeviceSyncState.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    monkeypatch.setattr(ub, "session", session)
+    monkeypatch.setattr(
+        kobo_sync_status, "current_user", SimpleNamespace(id=7))
+
+    kobo_sync_status.save_continuation_token("device", "request", "first")
+    kobo_sync_status.save_continuation_token("device", "request", "second")
+
+    rows = session.query(ub.KoboDeviceSyncState).all()
+    assert len(rows) == 1
+    assert rows[0].response_token == "second"
+    session.remove()
+
+
+def test_sync_uses_saved_continuation_cursor_for_replayed_token(monkeypatch, app):
+    """Nickel replays the original token while x-kobo-sync: continue is set."""
+    app.wsgi_app.is_proxied = True
+    request_token = "replayed-token"
+    advanced_token = SimpleNamespace(
+        books_last_modified=datetime(2024, 3, 1),
+        books_last_created=datetime.min,
+        books_last_id=42,
+        reading_state_last_modified=datetime(2024, 3, 1),
+    )
+    parsed = []
+    monkeypatch.setattr(
+        kobo, "SyncToken",
+        SimpleNamespace(SyncToken=SimpleNamespace(from_headers=lambda headers: (
+            parsed.append(headers), advanced_token)[1])))
+    monkeypatch.setattr(kobo, "reset_foreign_sync_token", lambda token: False)
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "continuation_token",
+        lambda device_key, token: advanced_token and "advanced-token")
+    saved = []
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "save_continuation_token",
+        lambda device_key, token, response_token: saved.append(
+            (device_key, token, response_token)))
+    monkeypatch.setattr(kobo, "pending_redownload_device_key", lambda: "device")
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "pending_redownload_ids", lambda key: set())
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "add_synced_books", lambda book_id: None)
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(
+        role_download=lambda: True, id=7, name="tester",
+        kobo_only_shelves_sync=False))
+    monkeypatch.setattr(kobo.config, "config_kepubifypath", False, raising=False)
+    monkeypatch.setattr(
+        kobo, "get_download_url_for_book", lambda *args, **kwargs: "download-url")
+    monkeypatch.setattr(kobo, "sync_shelves", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        kobo, "generate_sync_response",
+        lambda token, results, set_cont=False: SimpleNamespace(headers={
+            kobo.SYNC_TOKEN_HEADER: "response-token"}))
+
+    reading_state_model = SimpleNamespace(
+        book_id=column("reading.book_id"),
+        user_id=column("reading.user_id"),
+        last_modified=column("reading.last_modified"),
+    )
+    query = RecordingQuery(rows=[], count=0)
+
+    def session_query(*args, **kwargs):
+        if args and args[0] is reading_state_model:
+            return RecordingQuery()
+        return query
+
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        reconnect_db=lambda *args, **kwargs: None,
+        session=SimpleNamespace(query=session_query),
+        common_filters=lambda **kwargs: column("common_filter"),
+    ))
+    monkeypatch.setattr(kobo, "db", SimpleNamespace(
+        Books=SimpleNamespace(
+            id=column("books.id"),
+            timestamp=column("books.timestamp"),
+            last_modified=column("books.last_modified"),
+        ),
+        Data=SimpleNamespace(format=column("books.format")),
+    ))
+    monkeypatch.setattr(kobo, "ub", SimpleNamespace(
+        app_DB_path="app.db",
+        session=SimpleNamespace(query=lambda *args, **kwargs: RecordingQuery()),
+        ArchivedBook=SimpleNamespace(
+            book_id=column("archived.book_id"),
+            user_id=column("archived.user_id"),
+            last_modified=column("archived.last_modified"),
+            is_archived=column("archived.is_archived"),
+        ),
+        KoboReadingState=reading_state_model,
+    ))
+
+    with app.test_request_context(
+            "/kobo/token/v1/library/sync",
+            headers={kobo.SYNC_TOKEN_HEADER: request_token}):
+        _unwrap(kobo.HandleSyncRequest)()
+
+    assert parsed[0].get(kobo.SYNC_TOKEN_HEADER) == request_token
+    assert parsed[1].get(kobo.SYNC_TOKEN_HEADER) == "advanced-token"
+    assert saved == [("device", request_token, "response-token")]
+
+
+def test_sync_clears_saved_cursor_for_foreign_token(monkeypatch, app):
+    app.wsgi_app.is_proxied = True
+    token = SimpleNamespace(
+        books_last_modified=datetime(2024, 1, 1),
+        books_last_created=datetime(2024, 1, 1),
+        books_last_id=-1,
+        reading_state_last_modified=datetime(2024, 1, 1),
+    )
+    monkeypatch.setattr(
+        kobo, "SyncToken",
+        SimpleNamespace(SyncToken=SimpleNamespace(from_headers=lambda headers: token)))
+    monkeypatch.setattr(kobo, "reset_foreign_sync_token", lambda token: True)
+    cleared = []
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "clear_continuation_tokens",
+        lambda device_key: cleared.append(device_key))
+    continued = []
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "continuation_token",
+        lambda device_key, token: continued.append(device_key))
+    monkeypatch.setattr(kobo, "pending_redownload_device_key", lambda: "device")
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "pending_redownload_ids", lambda key: set())
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "add_synced_books", lambda book_id: None)
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(
+        role_download=lambda: True, id=7, name="tester",
+        kobo_only_shelves_sync=False))
+    monkeypatch.setattr(kobo.config, "config_kepubifypath", False, raising=False)
+    monkeypatch.setattr(
+        kobo, "get_download_url_for_book", lambda *args, **kwargs: "download-url")
+    monkeypatch.setattr(kobo, "sync_shelves", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        kobo, "generate_sync_response",
+        lambda token, results, set_cont=False: SimpleNamespace(headers={}))
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "save_continuation_token",
+        lambda *args, **kwargs: None)
+
+    reading_state_model = SimpleNamespace(
+        book_id=column("reading.book_id"),
+        user_id=column("reading.user_id"),
+        last_modified=column("reading.last_modified"),
+    )
+    query = RecordingQuery(rows=[], count=0)
+
+    def session_query(*args, **kwargs):
+        if args and args[0] is reading_state_model:
+            return RecordingQuery()
+        return query
+
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        reconnect_db=lambda *args, **kwargs: None,
+        session=SimpleNamespace(query=session_query),
+        common_filters=lambda **kwargs: column("common_filter"),
+    ))
+    monkeypatch.setattr(kobo, "db", SimpleNamespace(
+        Books=SimpleNamespace(
+            id=column("books.id"),
+            timestamp=column("books.timestamp"),
+            last_modified=column("books.last_modified"),
+        ),
+        Data=SimpleNamespace(format=column("books.format")),
+    ))
+    monkeypatch.setattr(kobo, "ub", SimpleNamespace(
+        app_DB_path="app.db",
+        session=SimpleNamespace(query=lambda *args, **kwargs: RecordingQuery()),
+        ArchivedBook=SimpleNamespace(
+            book_id=column("archived.book_id"),
+            user_id=column("archived.user_id"),
+            last_modified=column("archived.last_modified"),
+            is_archived=column("archived.is_archived"),
+        ),
+        KoboReadingState=reading_state_model,
+    ))
+
+    with app.test_request_context(
+            "/kobo/token/v1/library/sync",
+            headers={kobo.SYNC_TOKEN_HEADER: "stale-token"}):
+        _unwrap(kobo.HandleSyncRequest)()
+
+    assert cleared == ["device"]
+    assert continued == []
+
+
+def test_continuation_helpers_ignore_missing_dependencies(monkeypatch):
+    monkeypatch.setattr(kobo_sync_status, "current_user", SimpleNamespace(id=7))
+    monkeypatch.setattr(ub, "session", None, raising=False)
+    monkeypatch.setattr(ub, "KoboDeviceSyncState", None, raising=False)
+
+    assert kobo_sync_status.continuation_token("device", "request") == ""
+    kobo_sync_status.save_continuation_token("device", "request", "token")
+    kobo_sync_status.clear_continuation_tokens("device")
+    kobo_sync_status.clear_all_continuation_tokens(7)
+
+
+def test_clear_all_continuation_tokens_only_removes_requested_user(monkeypatch):
+    engine = create_engine("sqlite://")
+    ub.Base.metadata.create_all(
+        engine, tables=[ub.KoboDeviceSyncState.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    for user_id in (7, 9):
+        session.add(ub.KoboDeviceSyncState(
+            user_id=user_id, device_id="device",
+            request_token="request", response_token="token"))
+    session.commit()
+
+    kobo_sync_status.clear_all_continuation_tokens(7, session=session)
+
+    assert [row.user_id for row in session.query(ub.KoboDeviceSyncState).all()] == [9]
+    session.remove()
+
+
 def test_filter_device_handles_optional_device_columns():
     query = object()
 
@@ -1558,11 +1809,16 @@ def test_full_kobo_sync_rotates_sync_id(monkeypatch, app):
         lambda user_id: rotated.append(user_id) or "new-id")
     commits = []
     monkeypatch.setattr(ub, "session_commit", lambda message=None: commits.append(message))
+    cleared = []
+    monkeypatch.setattr(
+        kobo_sync_status, "clear_all_continuation_tokens",
+        lambda user_id: cleared.append(user_id))
 
     with app.app_context():
         response = admin.do_full_kobo_sync(7)
 
     assert rotated == [7]
+    assert cleared == [7]
     assert commits == ["2 sync entries deleted"]
     assert response.status_code == 200
 

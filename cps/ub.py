@@ -464,6 +464,23 @@ class KoboPendingRedownload(Base):
     # device's pending Full entitlement.
     device_id = Column(String, default='')
 
+
+class KoboDeviceSyncState(Base):
+    """Continuation cursor for a Kobo that does not echo x-kobo-synctoken.
+
+    Nickel reuses the original sync token for every ``x-kobo-sync: continue``
+    request instead of sending the token returned by the previous response.
+    Keeping the advanced token here lets each request select the next page
+    while the device keeps replaying the token that started the sync.
+    """
+    __tablename__ = 'kobo_device_sync_state'
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey('user.id'))
+    device_id = Column(String, default='')
+    request_token = Column(String, default='')
+    response_token = Column(String, default='')
+
+
 # The Kobo ReadingState API keeps track of 4 timestamped entities:
 #   ReadingState, StatusInfo, Statistics, CurrentBookmark
 # Which we map to the following 4 tables:

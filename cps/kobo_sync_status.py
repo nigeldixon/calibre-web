@@ -85,6 +85,62 @@ def consume_pending_redownload(book_id, device_key=None):
     ub.session_commit()
 
 
+def _sync_state_query(device_key=None):
+    session = getattr(ub, "session", None)
+    model = getattr(ub, "KoboDeviceSyncState", None)
+    if session is None or model is None:
+        return None, None
+    query = session.query(model).filter(model.user_id == current_user.id)
+    return session, _filter_device(query, model, device_key)
+
+
+def continuation_token(device_key=None, request_token=""):
+    """Return the advanced token for a device replaying the same request token."""
+    if not request_token:
+        return ""
+    session, query = _sync_state_query(device_key)
+    if query is None:
+        return ""
+    row = query.filter_by(request_token=request_token).first()
+    return row.response_token if row else ""
+
+
+def save_continuation_token(device_key=None, request_token="", response_token=""):
+    """Remember the cursor emitted for the token the device keeps replaying."""
+    session, query = _sync_state_query(device_key)
+    if query is None or not request_token or not response_token:
+        return
+    row = query.filter_by(request_token=request_token).first()
+    if row is None:
+        row = ub.KoboDeviceSyncState()
+        row.user_id = current_user.id
+        row.device_id = device_key or ''
+        row.request_token = request_token
+        session.add(row)
+    row.response_token = response_token
+    ub.session_commit()
+
+
+def clear_continuation_tokens(device_key=None):
+    """Drop continuation cursors, e.g. after a foreign token triggers a reset."""
+    session, query = _sync_state_query(device_key)
+    if query is None:
+        return
+    query.delete()
+    ub.session_commit()
+
+
+def clear_all_continuation_tokens(user_id, session=None):
+    """Drop every continuation cursor for a user after a forced full sync."""
+    model = getattr(ub, "KoboDeviceSyncState", None)
+    active_session = session or getattr(ub, "session", None)
+    if model is None or active_session is None:
+        return
+    active_session.query(model).filter(model.user_id == user_id).delete()
+    if session is None:
+        ub.session_commit()
+
+
 # Select all entries of current book in kobo_synced_books table, which are from current user and delete them
 def remove_synced_book(book_id, all=False, session=None):
     if not all:
