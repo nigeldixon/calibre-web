@@ -627,16 +627,17 @@ $(function() {
             $(e.relatedTarget).one('focus', function(e){$(this).blur();});
             var $modalBody = $(this).find(".modal-body");
 
-            // Prevent static assets from loading multiple times
-            var useCache = function(options) {
+            // The token is generated on demand; a cached modal can show a
+            // deleted token after Create/View is clicked again.
+            var noCache = function(options) {
                 options.async = true;
-                options.cache = true;
+                options.cache = false;
             };
-            preFilters.add(useCache);
+            preFilters.add(noCache);
 
             $.get(e.relatedTarget.href).done(function(content) {
                 $modalBody.html(content);
-                preFilters.remove(useCache);
+                preFilters.remove(noCache);
             });
         })
         .on("hidden.bs.modal", function() {

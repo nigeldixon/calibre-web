@@ -27,4 +27,6 @@ if "cps.gdriveutils" not in sys.modules:
     gdriveutils.getFileFromEbooksFolder = lambda *args, **kwargs: None
     gdriveutils.do_gdrive_download = lambda *args, **kwargs: None
     gdriveutils.updateGdriveCalibreFromLocal = lambda *args, **kwargs: None
+    gdriveutils.is_gdrive_ready = lambda: False
+    gdriveutils.gdrive_support = False
     sys.modules["cps.gdriveutils"] = gdriveutils

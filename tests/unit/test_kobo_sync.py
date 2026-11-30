@@ -8,7 +8,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import scoped_session, sessionmaker
 from sqlalchemy.sql.expression import column
 
-from cps import kobo, kobo_sync_status, ub
+from cps import admin, kobo, kobo_auth, kobo_sync_status, ub
 from cps.services import SyncToken as SyncTokenService
 
 
@@ -1442,6 +1442,203 @@ def test_sync_token_round_trips_book_cursor():
     token.books_last_id = "not-an-id"
     malformed = SyncTokenService.SyncToken.from_headers({header: token.build_sync_token()})
     assert malformed.books_last_id == -1
+
+
+def test_sync_token_round_trips_sync_id_and_accepts_legacy_tokens():
+    token = SyncTokenService.SyncToken(
+        raw_kobo_store_token="raw-store-token",
+        books_last_created=datetime(2024, 1, 1),
+        books_last_id=17,
+        kobo_sync_id="installation-user-id",
+    )
+    header = SyncTokenService.SyncToken.SYNC_TOKEN_HEADER
+
+    restored = SyncTokenService.SyncToken.from_headers({header: token.build_sync_token()})
+    assert restored.kobo_sync_id == "installation-user-id"
+
+    legacy_header = SyncTokenService.b64encode_json({
+        "version": "1-1-0",
+        "data": {
+            "raw_kobo_store_token": "",
+            "books_last_modified": 1700000000.0,
+            "books_last_id": 4,
+        },
+    })
+    legacy = SyncTokenService.SyncToken.from_headers({header: legacy_header})
+    assert legacy.kobo_sync_id == ""
+    assert legacy.books_last_id == 4
+
+
+def test_reset_foreign_sync_token_resets_cursors_only_once(monkeypatch):
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(kobo_sync_id="current-id"))
+    token = SyncTokenService.SyncToken(
+        raw_kobo_store_token="raw-store-token",
+        books_last_created=datetime(2024, 1, 1),
+        books_last_modified=datetime(2024, 1, 2),
+        archive_last_modified=datetime(2024, 1, 3),
+        reading_state_last_modified=datetime(2024, 1, 4),
+        tags_last_modified=datetime(2024, 1, 5),
+        books_last_id=17,
+        kobo_sync_id="old-id",
+    )
+
+    assert kobo.reset_foreign_sync_token(token) is True
+    assert token.books_last_created == datetime.min
+    assert token.books_last_modified == datetime.min
+    assert token.archive_last_modified == datetime.min
+    assert token.reading_state_last_modified == datetime.min
+    assert token.tags_last_modified == datetime.min
+    assert token.books_last_id == -1
+    assert token.raw_kobo_store_token == "raw-store-token"
+    assert token.kobo_sync_id == "current-id"
+
+    assert kobo.reset_foreign_sync_token(token) is False
+    assert token.books_last_modified == datetime.min
+
+    current = SyncTokenService.SyncToken(
+        books_last_modified=datetime(2024, 2, 1),
+        kobo_sync_id="current-id",
+    )
+    assert kobo.reset_foreign_sync_token(current) is False
+    assert current.books_last_modified == datetime(2024, 2, 1)
+
+
+def test_user_kobo_sync_id_migration_adds_and_populates_column(tmp_path):
+    database = tmp_path / "app.db"
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE user (id INTEGER PRIMARY KEY, name VARCHAR(64))"))
+        connection.execute(text(
+            "INSERT INTO user (id, name) VALUES (1, 'one'), (2, 'two')"))
+    session = scoped_session(sessionmaker(bind=engine))
+
+    ub.migrate_user_kobo_sync_id_table(engine, session)
+
+    columns = {column["name"] for column in inspect(engine).get_columns("user")}
+    assert "kobo_sync_id" in columns
+    with engine.connect() as connection:
+        sync_ids = connection.execute(text(
+            "SELECT kobo_sync_id FROM user ORDER BY id")).scalars().all()
+    assert len(sync_ids) == 2
+    assert all(sync_ids)
+    assert len(set(sync_ids)) == 2
+    session.remove()
+
+
+def test_rotate_kobo_sync_id_changes_existing_user():
+    engine = create_engine("sqlite://")
+    ub.Base.metadata.create_all(engine, tables=[ub.User.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    user = ub.User(name="tester", password="secret", kobo_sync_id="old-id")
+    session.add(user)
+    session.commit()
+
+    new_id = ub.rotate_kobo_sync_id(user.id, session)
+    session.commit()
+
+    assert new_id and new_id != "old-id"
+    assert session.query(ub.User).filter(ub.User.id == user.id).one().kobo_sync_id == new_id
+    assert ub.rotate_kobo_sync_id(999, session) == ""
+    session.remove()
+
+
+def test_full_kobo_sync_rotates_sync_id(monkeypatch, app):
+    class DeleteQuery:
+        def filter(self, *args):
+            return self
+
+        def delete(self):
+            return 2
+
+    monkeypatch.setattr(ub, "session", SimpleNamespace(query=lambda *args: DeleteQuery()))
+    rotated = []
+    monkeypatch.setattr(
+        ub, "rotate_kobo_sync_id",
+        lambda user_id: rotated.append(user_id) or "new-id")
+    commits = []
+    monkeypatch.setattr(ub, "session_commit", lambda message=None: commits.append(message))
+
+    with app.app_context():
+        response = admin.do_full_kobo_sync(7)
+
+    assert rotated == [7]
+    assert commits == ["2 sync entries deleted"]
+    assert response.status_code == 200
+
+
+def test_generate_auth_token_sets_no_store_header(monkeypatch, app):
+    class TokenQuery:
+        def filter(self, *args):
+            return self
+
+        def first(self):
+            return SimpleNamespace(auth_token="token")
+
+    class BookQuery:
+        def join(self, *args):
+            return self
+
+        def all(self):
+            return []
+
+    fake_ub = SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: TokenQuery()),
+        session_commit=lambda: None,
+        RemoteAuthToken=ub.RemoteAuthToken,
+        User=ub.User,
+    )
+    fake_response = SimpleNamespace(headers={})
+    monkeypatch.setattr(kobo_auth, "ub", fake_ub)
+    monkeypatch.setattr(
+        kobo_auth, "current_user",
+        SimpleNamespace(id=7, name="tester", role_admin=lambda: True))
+    monkeypatch.setattr(
+        kobo_auth, "calibre_db",
+        SimpleNamespace(session=SimpleNamespace(query=lambda *args: BookQuery())))
+    monkeypatch.setattr(
+        kobo_auth, "render_title_template", lambda *args, **kwargs: fake_response)
+
+    with app.test_request_context("/kobo_auth/generate_auth_token/7"):
+        response = _unwrap(kobo_auth.generate_auth_token)(7)
+
+    assert response is fake_response
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_user_kobo_sync_id_migration_keeps_existing_column(tmp_path):
+    database = tmp_path / "app.db"
+    engine = create_engine(f"sqlite:///{database}")
+    ub.Base.metadata.create_all(engine, tables=[ub.User.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    user = ub.User(name="tester", password="secret")
+    session.add(user)
+    session.commit()
+    original_id = user.kobo_sync_id
+
+    ub.migrate_user_kobo_sync_id_table(engine, session)
+
+    restored = session.query(ub.User).filter(ub.User.id == user.id).one()
+    assert restored.kobo_sync_id == original_id
+    session.remove()
+
+
+def test_migrate_database_runs_user_kobo_sync_id_migration(monkeypatch):
+    migrations = (
+        "add_missing_tables",
+        "migrate_registration_table",
+        "migrate_user_session_table",
+        "migrate_remote_auth_token_table",
+        "migrate_kobo_pending_redownload_table",
+        "migrate_user_kobo_sync_id_table",
+    )
+    called = []
+    for name in migrations:
+        monkeypatch.setattr(ub, name, lambda *args, _name=name: called.append(_name))
+
+    ub.migrate_Database(SimpleNamespace(bind=object()))
+
+    assert called == list(migrations)
 
 
 def test_whole_library_sync_uses_token_cursor_not_synced_ledger(monkeypatch, app):

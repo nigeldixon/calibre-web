@@ -78,6 +78,32 @@ def pending_redownload_device_key():
     return ":".join((auth_token, device_id))
 
 
+def reset_foreign_sync_token(sync_token):
+    """Give a token from another sync session exactly one full resync.
+
+    The device may have been syncing with Kobo's store, or with another
+    Calibre-Web installation, immediately before being pointed here. Its
+    timestamps therefore say nothing about this library. A per-user sync id
+    stored in both the database and the token identifies tokens issued by this
+    installation; anything else is reset once and stamped with the current id.
+    Continuation requests carry the new id and sync normally.
+    """
+    expected = getattr(current_user, "kobo_sync_id", "") or ""
+    token_id = getattr(sync_token, "kobo_sync_id", "") or ""
+    if token_id == expected:
+        return False
+
+    log.info("Kobo sync token belongs to another sync session; resetting cursors once")
+    sync_token.books_last_created = datetime.min
+    sync_token.books_last_modified = datetime.min
+    sync_token.books_last_id = -1
+    sync_token.archive_last_modified = datetime.min
+    sync_token.reading_state_last_modified = datetime.min
+    sync_token.tags_last_modified = datetime.min
+    sync_token.kobo_sync_id = expected
+    return True
+
+
 KOBO_IMAGEHOST_URL = "https://cdn.kobo.com/book-images"
 
 SYNC_ITEM_LIMIT = 100
@@ -253,6 +279,7 @@ def HandleSyncRequest():
         log.info("Users need download permissions for syncing library to Kobo reader")
         return abort(403)
     sync_token = SyncToken.SyncToken.from_headers(request.headers)
+    reset_foreign_sync_token(sync_token)
     log.info("Kobo library sync request received")
     log.debug("SyncToken: {}".format(sync_token))
     log.debug("Download link format {}".format(get_download_url_for_book('[bookid]', '[bookformat]')))
