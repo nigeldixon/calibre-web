@@ -24,16 +24,18 @@ def _unwrap(func):
 class RecordingQuery:
     """Query stand-in that records filters and returns a fixed page."""
 
-    def __init__(self, rows=(), count=0, filters=None, orders=None):
+    def __init__(self, rows=(), count=0, filters=None, orders=None, joins=None):
         self.rows = list(rows)
         self._count = count
         self.filters = filters if filters is not None else []
         self.orders = orders if orders is not None else []
+        self.joins = joins if joins is not None else []
 
     def query(self, *args):
         return self
 
     def join(self, *args):
+        self.joins.extend(args)
         return self
 
     def outerjoin(self, *args):
@@ -63,6 +65,9 @@ class RecordingQuery:
         return None
 
     def one_or_none(self):
+        return None
+
+    def scalar(self):
         return None
 
     def __iter__(self):
@@ -149,6 +154,149 @@ def test_save_continuation_token_updates_existing_row(monkeypatch):
     assert len(rows) == 1
     assert rows[0].response_token == "second"
     session.remove()
+
+
+def test_latest_continuation_token_uses_newest_row_for_device(monkeypatch):
+    engine = create_engine("sqlite://")
+    ub.Base.metadata.create_all(
+        engine, tables=[ub.KoboDeviceSyncState.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    monkeypatch.setattr(ub, "session", session)
+    monkeypatch.setattr(
+        kobo_sync_status, "current_user", SimpleNamespace(id=7))
+
+    assert kobo_sync_status.latest_continuation_token("device") == ""
+
+    kobo_sync_status.save_continuation_token("device", "old", "first")
+    kobo_sync_status.save_continuation_token("device", "new", "second")
+    kobo_sync_status.save_continuation_token("other", "new", "other-token")
+
+    assert kobo_sync_status.latest_continuation_token("device") == "second"
+    assert kobo_sync_status.latest_continuation_token("other") == "other-token"
+    session.remove()
+
+
+@pytest.mark.parametrize(
+    "saved_sync_id,user_sync_id", [("", ""), ("other", "mine")])
+def test_sync_uses_latest_cursor_on_continue_with_changed_token(
+        monkeypatch, app, saved_sync_id, user_sync_id):
+    """A continue request uses the newest cursor, but only from this install."""
+    app.wsgi_app.is_proxied = True
+    request_token = "replayed-token"
+    advanced_token = SimpleNamespace(
+        books_last_modified=datetime(2024, 3, 1),
+        books_last_created=datetime.min,
+        books_last_id=42,
+        reading_state_last_modified=datetime(2024, 3, 1),
+        kobo_sync_id=saved_sync_id,
+    )
+    parsed = []
+    monkeypatch.setattr(
+        kobo, "SyncToken",
+        SimpleNamespace(SyncToken=SimpleNamespace(from_headers=lambda headers: (
+            parsed.append(headers), advanced_token)[1])))
+    resets = []
+
+    def record_reset(token):
+        resets.append(token)
+        return False
+
+    monkeypatch.setattr(kobo, "reset_foreign_sync_token", record_reset)
+    clears = []
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "clear_continuation_tokens",
+        lambda device_key: clears.append(device_key))
+
+    def no_exact_match(device_key, token):
+        assert token == request_token
+        return ""
+
+    monkeypatch.setattr(kobo.kobo_sync_status, "continuation_token", no_exact_match)
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "latest_continuation_token",
+        lambda device_key: "advanced-token")
+    saved = []
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "save_continuation_token",
+        lambda device_key, token, response_token: saved.append(
+            (device_key, token, response_token)))
+    monkeypatch.setattr(kobo, "pending_redownload_device_key", lambda: "device")
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "pending_redownload_ids", lambda key: set())
+    monkeypatch.setattr(
+        kobo.kobo_sync_status, "add_synced_books", lambda book_id: None)
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(
+        role_download=lambda: True, id=7, name="tester",
+        kobo_only_shelves_sync=False, kobo_sync_id=user_sync_id))
+    monkeypatch.setattr(kobo.config, "config_kepubifypath", False, raising=False)
+    monkeypatch.setattr(
+        kobo, "get_download_url_for_book", lambda *args, **kwargs: "download-url")
+    monkeypatch.setattr(kobo, "sync_shelves", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        kobo, "generate_sync_response",
+        lambda token, results, set_cont=False: SimpleNamespace(headers={
+            kobo.SYNC_TOKEN_HEADER: "response-token"}))
+
+    reading_state_model = SimpleNamespace(
+        book_id=column("reading.book_id"),
+        user_id=column("reading.user_id"),
+        last_modified=column("reading.last_modified"),
+    )
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        reconnect_db=lambda *args, **kwargs: None,
+        session=SimpleNamespace(query=lambda *args, **kwargs: RecordingQuery()),
+        common_filters=lambda **kwargs: column("common_filter"),
+    ))
+    monkeypatch.setattr(kobo, "db", SimpleNamespace(
+        Books=SimpleNamespace(
+            id=column("books.id"),
+            timestamp=column("books.timestamp"),
+            last_modified=column("books.last_modified"),
+        ),
+        Data=SimpleNamespace(format=column("books.format")),
+    ))
+    monkeypatch.setattr(kobo, "ub", SimpleNamespace(
+        app_DB_path="app.db",
+        session=SimpleNamespace(query=lambda *args, **kwargs: RecordingQuery()),
+        ArchivedBook=SimpleNamespace(
+            book_id=column("archived.book_id"),
+            user_id=column("archived.user_id"),
+            last_modified=column("archived.last_modified"),
+            is_archived=column("archived.is_archived"),
+        ),
+        KoboReadingState=reading_state_model,
+    ))
+
+    with app.test_request_context(
+            "/kobo/token/v1/library/sync",
+            headers={kobo.SYNC_TOKEN_HEADER: request_token,
+                     "X-Kobo-sync": "continue"}):
+        _unwrap(kobo.HandleSyncRequest)()
+
+    assert parsed[0].get(kobo.SYNC_TOKEN_HEADER) == request_token
+    assert saved == [("device", request_token, "response-token")]
+    if saved_sync_id == user_sync_id:
+        assert clears == []
+        assert resets == []
+    else:
+        assert clears == ["device"]
+        assert resets == [advanced_token]
+
+
+def test_continuation_cursor_must_match_current_installation(monkeypatch):
+    monkeypatch.setattr(
+        kobo, "current_user", SimpleNamespace(kobo_sync_id="installation-a"))
+    header = kobo.SYNC_TOKEN_HEADER
+
+    def token(sync_id):
+        value = SyncTokenService.SyncToken(kobo_sync_id=sync_id)
+        return value.build_sync_token()
+
+    assert kobo._continuation_for_current_sync("") == ""
+    assert kobo._continuation_for_current_sync("e30") == ""
+    assert kobo._continuation_for_current_sync(token("installation-b")) == ""
+    assert kobo._continuation_for_current_sync(token("installation-a")).startswith(
+        "eyJ")
 
 
 def test_sync_uses_saved_continuation_cursor_for_replayed_token(monkeypatch, app):
@@ -238,7 +386,7 @@ def test_sync_uses_saved_continuation_cursor_for_replayed_token(monkeypatch, app
         _unwrap(kobo.HandleSyncRequest)()
 
     assert parsed[0].get(kobo.SYNC_TOKEN_HEADER) == request_token
-    assert parsed[1].get(kobo.SYNC_TOKEN_HEADER) == "advanced-token"
+    assert parsed[-1].get(kobo.SYNC_TOKEN_HEADER) == "advanced-token"
     assert saved == [("device", request_token, "response-token")]
 
 
@@ -333,6 +481,7 @@ def test_continuation_helpers_ignore_missing_dependencies(monkeypatch):
     monkeypatch.setattr(ub, "KoboDeviceSyncState", None, raising=False)
 
     assert kobo_sync_status.continuation_token("device", "request") == ""
+    assert kobo_sync_status.latest_continuation_token("device") == ""
     kobo_sync_status.save_continuation_token("device", "request", "token")
     kobo_sync_status.clear_continuation_tokens("device")
     kobo_sync_status.clear_all_continuation_tokens(7)
@@ -1646,6 +1795,92 @@ def test_create_book_entitlement_uses_timestamp_when_last_modified_missing():
     assert entitlement["LastModified"] == "2020-01-02T03:04:05Z"
     assert entitlement["Created"] == "2020-01-02T03:04:05Z"
     assert entitlement["ActivePeriod"]["From"] == "2020-01-02T03:04:05Z"
+
+
+def test_book_change_filter_uses_id_only_during_capped_full_sync(monkeypatch):
+    from sqlalchemy import Column, DateTime, Integer, MetaData, Table, create_engine, select
+
+    metadata = MetaData()
+    books = Table(
+        "books", metadata,
+        Column("id", Integer, primary_key=True),
+        Column("last_modified", DateTime),
+    )
+    engine = create_engine("sqlite:///:memory:")
+    metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.execute(books.insert(), [
+            {"id": 1, "last_modified": datetime(2025, 1, 1)},
+            {"id": 8, "last_modified": datetime(2020, 1, 1)},
+        ])
+
+    monkeypatch.setattr(kobo, "db", SimpleNamespace(Books=SimpleNamespace(id=books.c.id)))
+    token = SimpleNamespace(
+        books_last_created=datetime.min,
+        books_last_modified=datetime(2020, 1, 1),
+        books_last_id=7,
+    )
+
+    with engine.connect() as connection:
+        ids = connection.execute(
+            select(books.c.id).where(
+                kobo.book_change_filter(token, books.c.last_modified))
+        ).scalars().all()
+    engine.dispose()
+
+    assert ids == [8]
+    assert kobo._full_sync_in_progress(token) is True
+    token.books_last_created = datetime(2024, 1, 1)
+    assert kobo._full_sync_in_progress(token) is False
+
+
+def test_dedupe_can_emit_in_book_id_order():
+    rows = [
+        SimpleNamespace(
+            Books=SimpleNamespace(id=30),
+            last_modified=datetime(2024, 1, 1),
+            date_added=None),
+        SimpleNamespace(
+            Books=SimpleNamespace(id=2),
+            last_modified=datetime(2024, 2, 1),
+            date_added=None),
+        SimpleNamespace(
+            Books=SimpleNamespace(id=2),
+            last_modified=datetime(2024, 3, 1),
+            date_added=None),
+    ]
+
+    assert [row.Books.id for row in kobo._dedupe_changed_books(
+        rows, order_by_id=True)] == [2, 30]
+    by_timestamp = kobo._dedupe_changed_books(rows)
+    assert [row.Books.id for row in by_timestamp] == [30, 2]
+    assert [row.last_modified for row in by_timestamp
+            if row.Books.id == 2] == [datetime(2024, 3, 1)]
+
+
+def test_max_created_through_applies_shelf_filters(monkeypatch, app):
+    query = RecordingQuery()
+    query.scalar = lambda: datetime(2024, 2, 1)
+    with app.app_context():
+        monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+            session=SimpleNamespace(query=lambda *args, **kwargs: query),
+            common_filters=lambda **kwargs: column("common_filter")))
+        monkeypatch.setattr(kobo, "db", SimpleNamespace(
+            Books=SimpleNamespace(
+                id=column("books.id"), timestamp=column("books.timestamp")),
+            Data=SimpleNamespace(format=column("books.format")),
+        ))
+        monkeypatch.setattr(kobo, "ub", SimpleNamespace(
+            BookShelf=SimpleNamespace(book_id=column("shelf.book_id")),
+            Shelf=SimpleNamespace(
+                user_id=column("shelf.user_id"), kobo_sync=column("shelf.kobo_sync")),
+        ))
+        monkeypatch.setattr(kobo, "current_user", SimpleNamespace(id=7))
+
+        assert kobo._max_created_through(-1, True) == datetime.min
+        assert kobo._max_created_through(42, True) == datetime(2024, 2, 1)
+        assert len(query.joins) == 4
+        assert len(query.filters) == 5
 
 
 def test_book_change_filter_uses_id_as_timestamp_tie_breaker():

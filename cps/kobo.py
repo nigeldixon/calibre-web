@@ -105,6 +105,25 @@ def reset_foreign_sync_token(sync_token):
     return True
 
 
+def _wants_continuation():
+    """Nickel sets this header on every replayed full-sync request."""
+    return (request.headers.get("X-Kobo-sync", "") or "").lower() == "continue"
+
+
+def _continuation_for_current_sync(token):
+    """Only reuse a saved cursor if it was issued by this installation."""
+    if not token:
+        return ""
+    try:
+        parsed = SyncToken.SyncToken.from_headers({SYNC_TOKEN_HEADER: token})
+    except Exception:
+        return ""
+    expected = getattr(current_user, "kobo_sync_id", "") or ""
+    if (getattr(parsed, "kobo_sync_id", "") or "") != expected:
+        return ""
+    return token
+
+
 KOBO_IMAGEHOST_URL = "https://cdn.kobo.com/book-images"
 
 SYNC_ITEM_LIMIT = 100
@@ -231,8 +250,33 @@ def convert_to_kobo_timestamp_string(timestamp):
         return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _full_sync_in_progress(sync_token):
+    """A capped initial/reset sync advances by book id, not timestamp."""
+    return (getattr(sync_token, "books_last_created", None) == datetime.min
+            and getattr(sync_token, "books_last_id", -1) >= 0)
+
+
+def _max_created_through(books_last_id, only_kobo_shelves):
+    """Created cursor covering every book emitted by a capped full sync."""
+    if books_last_id < 0:
+        return datetime.min
+    query = (calibre_db.session.query(func.max(db.Books.timestamp))
+             .join(db.Data)
+             .filter(db.Data.format.in_(KOBO_FORMATS))
+             .filter(calibre_db.common_filters(allow_show_archived=True))
+             .filter(db.Books.id <= books_last_id))
+    if only_kobo_shelves:
+        query = (query.join(ub.BookShelf, db.Books.id == ub.BookShelf.book_id)
+                 .join(ub.Shelf)
+                 .filter(ub.Shelf.user_id == current_user.id)
+                 .filter(ub.Shelf.kobo_sync))
+    return _naive_utc(query.scalar()) or datetime.min
+
+
 def book_change_filter(sync_token, change_timestamp):
     """Select changes newer than the device token, using the book id for ties."""
+    if _full_sync_in_progress(sync_token):
+        return db.Books.id > sync_token.books_last_id
     if sync_token.books_last_id > -1:
         return or_(
             change_timestamp > sync_token.books_last_modified,
@@ -255,7 +299,7 @@ def _changed_entry_timestamp(row):
     return max(values) if values else None
 
 
-def _dedupe_changed_books(books):
+def _dedupe_changed_books(books, order_by_id=False):
     """Return one row per book, using that book's latest change row.
 
     Shelf-mode queries can return several rows for a book with different
@@ -269,6 +313,9 @@ def _dedupe_changed_books(books):
         previous = latest.get(book_id)
         if previous is None or timestamp > previous[0]:
             latest[book_id] = (timestamp, row)
+    if order_by_id:
+        return [row for _, row in sorted(
+            latest.values(), key=lambda item: item[1].Books.id)]
     return [row for _, row in sorted(
         latest.values(), key=lambda item: (item[0], item[1].Books.id))]
 
@@ -285,7 +332,15 @@ def HandleSyncRequest():
     # Nickel keeps replaying the token that started a continue sequence. A saved
     # response token proves this continuation was issued by this installation,
     # even when the replayed token itself came from another sync session.
-    continued = kobo_sync_status.continuation_token(device_key, request_token)
+    continued = _continuation_for_current_sync(
+        kobo_sync_status.continuation_token(device_key, request_token))
+    if not continued and _wants_continuation():
+        # Nickel may normalize the replayed token. On a continue request the
+        # newest cursor saved for this device is authoritative.
+        candidate = kobo_sync_status.latest_continuation_token(device_key)
+        continued = _continuation_for_current_sync(candidate)
+        if candidate and not continued:
+            kobo_sync_status.clear_continuation_tokens(device_key)
     if continued:
         sync_token = SyncToken.SyncToken.from_headers(
             {SYNC_TOKEN_HEADER: continued})
@@ -321,6 +376,7 @@ def HandleSyncRequest():
     book_last_modified = func.coalesce(db.Books.last_modified, db.Books.timestamp)
     archive_change_timestamp = func.coalesce(ub.ArchivedBook.last_modified, book_last_modified)
 
+    full_sync = _full_sync_in_progress(sync_token)
     if only_kobo_shelves:
         book_change_timestamp = func.max(book_last_modified, archive_change_timestamp,
                                          ub.BookShelf.date_added)
@@ -337,11 +393,10 @@ def HandleSyncRequest():
                            .join(ub.BookShelf, db.Books.id == ub.BookShelf.book_id)
                            .join(ub.Shelf)
                            .filter(ub.Shelf.user_id == current_user.id)
-                           .filter(ub.Shelf.kobo_sync)
-                           .order_by(book_change_timestamp)
-                           .order_by(db.Books.id)
-                           .order_by(ub.ArchivedBook.last_modified)
-                           .distinct())
+                           .filter(ub.Shelf.kobo_sync))
+        order_args = ((db.Books.id,) if full_sync else
+                      (book_change_timestamp, db.Books.id, ub.ArchivedBook.last_modified))
+        changed_entries = changed_entries.order_by(*order_args).distinct()
     else:
         book_change_timestamp = func.max(book_last_modified, archive_change_timestamp)
         changed_entries = calibre_db.session.query(db.Books,
@@ -352,12 +407,14 @@ def HandleSyncRequest():
                                                                           ub.ArchivedBook.user_id == current_user.id))
                            .filter(book_change_filter(sync_token, book_change_timestamp))
                            .filter(calibre_db.common_filters(allow_show_archived=True))
-                           .filter(db.Data.format.in_(KOBO_FORMATS))
-                           .order_by(book_change_timestamp)
-                           .order_by(db.Books.id))
+                           .filter(db.Data.format.in_(KOBO_FORMATS)))
+        order_args = ((db.Books.id,) if full_sync else
+                      (book_change_timestamp, db.Books.id))
+        changed_entries = changed_entries.order_by(*order_args)
 
     reading_states_in_new_entitlements = []
-    books = _dedupe_changed_books(changed_entries.limit(SYNC_ITEM_LIMIT).all())
+    paged_rows = changed_entries.limit(SYNC_ITEM_LIMIT).all()
+    books = _dedupe_changed_books(paged_rows, order_by_id=full_sync)
 
     # A rewritten book is offered as Preview first so Nickel drops the old
     # download. The next request must send it as New so Nickel fetches the
@@ -502,7 +559,8 @@ def HandleSyncRequest():
     # re-download appended after the page was read.
     paged_books = [book for book in emitted_books
                    if not getattr(book, "pending_addition", False)]
-    books_last_id = paged_books[-1].Books.id if paged_books else -1
+    books_last_id = (paged_books[-1].Books.id if paged_books
+                     else sync_token.books_last_id)
 
     for archived in emitted_books:
         archived_timestamp = _naive_utc(getattr(archived, "last_modified", None))
@@ -511,12 +569,11 @@ def HandleSyncRequest():
                 new_archived_last_modified, archived_timestamp
             )
 
-    # no. of books returned
-    book_count = changed_entries.count()
-    # Only continue when this page was full. Treating any returned book as a
-    # partial page leaves books_last_created at year one forever on a small
-    # library, so later rewrites keep being classified as new entitlements.
-    cont_sync |= book_count > SYNC_ITEM_LIMIT
+    # Count the deduplicated page, not raw shelf/data join rows: 1,720 rows
+    # for 50 books must not keep the sync in continue mode forever.
+    book_count = len(books)
+    # A full raw page may still hide later books behind shelf/data duplicates.
+    cont_sync |= len(paged_rows) >= SYNC_ITEM_LIMIT
     log.debug("Remaining books to Sync: {}".format(book_count))
     # generate reading state data
     changed_reading_states = ub.session.query(ub.KoboReadingState)
@@ -554,6 +611,10 @@ def HandleSyncRequest():
 
     # update last created timestamp to distinguish between new and changed entitlements
     if not cont_sync:
+        if full_sync:
+            new_books_last_created = max(
+                new_books_last_created,
+                _max_created_through(books_last_id, only_kobo_shelves))
         sync_token.books_last_created = new_books_last_created
     sync_token.books_last_modified = new_books_last_modified
     sync_token.books_last_id = books_last_id
