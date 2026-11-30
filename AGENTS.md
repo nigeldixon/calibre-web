@@ -8,7 +8,7 @@
 
 ## Setup and runtime
 
-- CI uses Python 3.12; install app deps with `python -m pip install -r requirements.txt`. Test deps used by CI: `pytest pytest-cov diff-cover pytest-playwright playwright==1.65.2 requests defusedxml`.
+- CI uses Python 3.12; install app deps with `python -m pip install -r requirements.txt`. Test deps used by CI: `pytest pytest-cov diff-cover pytest-playwright playwright==1.65.2 requests defusedxml 'jsonschema>=3.2.0,<4.30.0'`. The Kobo E2E server needs jsonschema installed; `tests/conftest.py` only stubs it for in-process unit tests.
 - Full test setup needs system deps `libmagic1 imagemagick`, Playwright Chromium (`playwright install --with-deps chromium`), Node 20 for JavaScript workflow-script coverage, and `bash` for shell coverage. Without Node, JS assertions skip silently.
 - Run locally from the repo root with `python cps.py`; default URL is `http://localhost:8083`.
 - `app.db` and `library/metadata.db` are tracked sample/test databases. Browser/functional fixtures copy them into temp dirs; do not edit the tracked copies to change test state.
