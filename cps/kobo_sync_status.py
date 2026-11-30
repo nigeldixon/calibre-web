@@ -105,6 +105,15 @@ def continuation_token(device_key=None, request_token=""):
     return row.response_token if row else ""
 
 
+def latest_continuation_token(device_key=None):
+    """Return the newest cursor saved for this device, whatever token was replayed."""
+    session, query = _sync_state_query(device_key)
+    if query is None:
+        return ""
+    row = query.order_by(ub.KoboDeviceSyncState.id.desc()).first()
+    return row.response_token if row else ""
+
+
 def save_continuation_token(device_key=None, request_token="", response_token=""):
     """Remember the cursor emitted for the token the device keeps replaying."""
     session, query = _sync_state_query(device_key)
