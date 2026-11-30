@@ -352,6 +352,26 @@ def test_clear_all_continuation_tokens_only_removes_requested_user(monkeypatch):
     session.remove()
 
 
+def test_clear_all_continuation_tokens_commits_with_default_session(monkeypatch):
+    engine = create_engine("sqlite://")
+    ub.Base.metadata.create_all(
+        engine, tables=[ub.KoboDeviceSyncState.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    session.add(ub.KoboDeviceSyncState(
+        user_id=7, device_id="device",
+        request_token="request", response_token="token"))
+    session.commit()
+    monkeypatch.setattr(ub, "session", session)
+    commits = []
+    monkeypatch.setattr(ub, "session_commit", lambda: commits.append(True))
+
+    kobo_sync_status.clear_all_continuation_tokens(7)
+
+    assert session.query(ub.KoboDeviceSyncState).count() == 0
+    assert commits == [True]
+    session.remove()
+
+
 def test_filter_device_handles_optional_device_columns():
     query = object()
 
