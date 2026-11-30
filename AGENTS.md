@@ -25,7 +25,7 @@
   pytest tests/workflow_scripts -q
   pytest tests/unit tests/functional tests/workflow_scripts -q
   ```
-- CI coverage enumerates app modules explicitly. New app modules need `--cov=...` additions to be counted; current unit step includes `--cov=cps.epub_chapters` and functional step appends coverage for `cps.epub_chapters`, `cps.kobo`, and `cps.kobo_auth`.
+- CI coverage enumerates app modules explicitly. New app modules need `--cov=...` additions to be counted; current unit step includes `--cov=cps.admin`, `--cov=cps.epub_chapters`, and `--cov=cps.kobo_auth`, and functional step appends coverage for `cps.epub_chapters`, `cps.kobo`, and `cps.kobo_auth`.
 - E2E/functional browser fixtures set `CALIBRE_WEB_TEST_COVERAGE=1` in CI to collect server-side coverage. They start `cps.py` against a copied fixture library and free port; login defaults are `admin` / `admin123`.
 - `tests/conftest.py` stubs `cps.gdriveutils` and, when missing, `jsonschema`. A passing import/test does not prove optional deps are installed.
 - In this workspace Playwright Chromium needs `LD_LIBRARY_PATH=/tmp/opencode/libatomic`; verified command: `LD_LIBRARY_PATH=/tmp/opencode/libatomic .venv/bin/pytest tests/e2e/test_cover_editor_browser.py -q`.
