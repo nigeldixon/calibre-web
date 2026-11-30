@@ -282,17 +282,17 @@ def HandleSyncRequest():
     request_token = request.headers.get(SYNC_TOKEN_HEADER, "")
     sync_token = SyncToken.SyncToken.from_headers(request.headers)
     device_key = pending_redownload_device_key()
-    if reset_foreign_sync_token(sync_token):
+    # Nickel keeps replaying the token that started a continue sequence. A saved
+    # response token proves this continuation was issued by this installation,
+    # even when the replayed token itself came from another sync session.
+    continued = kobo_sync_status.continuation_token(device_key, request_token)
+    if continued:
+        sync_token = SyncToken.SyncToken.from_headers(
+            {SYNC_TOKEN_HEADER: continued})
+    elif reset_foreign_sync_token(sync_token):
         # The old cursor belongs to another sync session, so any page saved
         # for this device must not be reused.
         kobo_sync_status.clear_continuation_tokens(device_key)
-    elif request_token:
-        # Nickel keeps replaying the token that started a continue sequence.
-        # Use the cursor we emitted for it instead of offering the same page.
-        continued = kobo_sync_status.continuation_token(device_key, request_token)
-        if continued:
-            sync_token = SyncToken.SyncToken.from_headers(
-                {SYNC_TOKEN_HEADER: continued})
     log.info("Kobo library sync request received")
     log.debug("SyncToken: {}".format(sync_token))
     log.debug("Download link format {}".format(get_download_url_for_book('[bookid]', '[bookformat]')))

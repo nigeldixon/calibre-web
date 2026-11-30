@@ -166,7 +166,10 @@ def test_sync_uses_saved_continuation_cursor_for_replayed_token(monkeypatch, app
         kobo, "SyncToken",
         SimpleNamespace(SyncToken=SimpleNamespace(from_headers=lambda headers: (
             parsed.append(headers), advanced_token)[1])))
-    monkeypatch.setattr(kobo, "reset_foreign_sync_token", lambda token: False)
+    def fail_on_reset(token):
+        raise AssertionError("saved continuation must not be treated as foreign")
+
+    monkeypatch.setattr(kobo, "reset_foreign_sync_token", fail_on_reset)
     monkeypatch.setattr(
         kobo.kobo_sync_status, "continuation_token",
         lambda device_key, token: advanced_token and "advanced-token")
@@ -258,7 +261,7 @@ def test_sync_clears_saved_cursor_for_foreign_token(monkeypatch, app):
     continued = []
     monkeypatch.setattr(
         kobo.kobo_sync_status, "continuation_token",
-        lambda device_key, token: continued.append(device_key))
+        lambda device_key, token: continued.append(device_key) or "")
     monkeypatch.setattr(kobo, "pending_redownload_device_key", lambda: "device")
     monkeypatch.setattr(
         kobo.kobo_sync_status, "pending_redownload_ids", lambda key: set())
@@ -321,7 +324,7 @@ def test_sync_clears_saved_cursor_for_foreign_token(monkeypatch, app):
         _unwrap(kobo.HandleSyncRequest)()
 
     assert cleared == ["device"]
-    assert continued == []
+    assert continued == ["device"]
 
 
 def test_continuation_helpers_ignore_missing_dependencies(monkeypatch):
