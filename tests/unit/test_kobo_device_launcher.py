@@ -528,7 +528,7 @@ def test_query_uses_book_title_and_prefers_currently_read_book(device):
     result = run_launcher(device, "--debug")
 
     assert result.returncode == 0, result.stderr
-    debug_text = (device.addon / "debug.txt").read_text(encoding="utf-8")
+    debug_text = (device.addon / "debug.log").read_text(encoding="utf-8")
     assert f"uuid:     {DEFAULT_UUID}" in debug_text
     assert "title:    Dracula" in debug_text
     assert "location: chapter1.xhtml" in debug_text
@@ -546,7 +546,7 @@ def test_debug_mode_writes_parsed_values_without_opening_browser(device):
     result = run_launcher(device, "--debug")
 
     assert result.returncode == 0, result.stderr
-    debug_text = (device.addon / "debug.txt").read_text(encoding="utf-8")
+    debug_text = (device.addon / "debug.log").read_text(encoding="utf-8")
     debug_lines = debug_text.splitlines()
     assert debug_lines[0].startswith("arch:     ") and debug_lines[0].split(":", 1)[1].strip()
     assert debug_lines[1].startswith("reader:   ") and debug_lines[1].split(":", 1)[1].strip()
@@ -566,7 +566,7 @@ def test_debug_mode_reports_selected_text(device):
     result = run_launcher(device, "--debug", "Selected heading")
 
     assert result.returncode == 0, result.stderr
-    debug_text = (device.addon / "debug.txt").read_text(encoding="utf-8")
+    debug_text = (device.addon / "debug.log").read_text(encoding="utf-8")
     assert "name:     Selected heading" in debug_text
     assert (
         f"url:      {DEFAULT_BASE}/chapters/{DEFAULT_UUID}"
@@ -588,7 +588,7 @@ def test_sideloaded_book_is_rejected_but_debug_still_works(device):
 
     debug_result = run_launcher(device, "--debug")
     assert debug_result.returncode == 0
-    assert (device.addon / "debug.txt").exists()
+    assert (device.addon / "debug.log").exists()
 
 
 @pytest.mark.parametrize(
@@ -709,7 +709,7 @@ def test_diagnostic_menu_entries_are_commented_out():
 
 
 def test_launcher_uses_tracker_chapter_when_state_is_fresh(device):
-    (device.addon / "page-state.txt").write_text(
+    (device.addon / "page-state.dat").write_text(
         "\n".join(
             [
                 "view=ReadingView",
@@ -748,8 +748,35 @@ def test_launcher_uses_tracker_chapter_when_state_is_fresh(device):
     assert_browser_url(device, expected_url)
 
 
-def test_launcher_ignores_stale_tracker_state(device):
+def test_launcher_removes_legacy_book_visible_runtime_files(device):
     (device.addon / "page-state.txt").write_text(
+        "\n".join([
+            "view=ReadingView",
+            "page=14",
+            f"uuid={DEFAULT_UUID}",
+            "title=Dracula",
+            "last_page=14",
+            "max_page=14",
+            "resets=1",
+            f"updated={int(time.time())}",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    (device.addon / "debug.txt").write_text("old debug\n", encoding="utf-8")
+    (device.addon / "current-book.txt").write_text("stale query\n", encoding="utf-8")
+
+    result = run_launcher(device, "--debug")
+
+    assert result.returncode == 0, result.stderr
+    assert not (device.addon / "page-state.txt").exists()
+    assert not (device.addon / "debug.txt").exists()
+    assert not (device.addon / "current-book.txt").exists()
+    assert (device.addon / "page-state.dat").exists()
+    assert (device.addon / "debug.log").exists()
+
+
+def test_launcher_ignores_stale_tracker_state(device):
+    (device.addon / "page-state.dat").write_text(
         "\n".join(
             [
                 "view=ReadingView",
@@ -783,7 +810,7 @@ def test_launcher_uses_idle_tracker_state_while_tracker_is_alive(device):
     try:
         (device.addon / "track_page.pid").write_text(
             f"{tracker.pid}\n", encoding="utf-8")
-        (device.addon / "page-state.txt").write_text(
+        (device.addon / "page-state.dat").write_text(
             "\n".join([
                 "view=ReadingView",
                 "page=14",
@@ -845,7 +872,7 @@ def test_tracker_records_page_events_and_chapter_resets(device):
         run_tracker(device)
 
     state = {}
-    for line in (device.addon / "page-state.txt").read_text(encoding="utf-8").splitlines():
+    for line in (device.addon / "page-state.dat").read_text(encoding="utf-8").splitlines():
         key, _, value = line.partition("=")
         state[key] = value
     assert state["view"] == "HomePageView"
@@ -883,13 +910,52 @@ def test_tracker_ignores_ordinary_backward_page_turns(device):
         run_tracker(device)
 
     state = {}
-    for line in (device.addon / "page-state.txt").read_text(encoding="utf-8").splitlines():
+    for line in (device.addon / "page-state.dat").read_text(encoding="utf-8").splitlines():
         key, _, value = line.partition("=")
         state[key] = value
     assert state["page"] == "1"
     assert state["last_page"] == "1"
     assert state["max_page"] == "3"
     assert state["resets"] == "0"
+
+
+def test_tracker_renames_legacy_page_state(device):
+    (device.addon / "page-state.txt").write_text(
+        "\n".join([
+            "view=ReadingView",
+            "page=12",
+            f"uuid={DEFAULT_UUID}",
+            "title=Dracula",
+            "last_page=12",
+            "max_page=12",
+            "resets=3",
+            "updated=0",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    write_stub(
+        device.bin_dir / "qndb",
+        "\n".join([
+            'if [ "$1" = "-m" ]; then',
+            '    printf "ReadingView\\n"',
+            "    exit 0",
+            "fi",
+            "printf 'rvPageChanged 3\\n'",
+        ]) + "\n",
+    )
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_tracker(device)
+
+    assert not (device.addon / "page-state.txt").exists()
+    assert not list(device.addon.glob("*.txt"))
+    state = {}
+    for line in (device.addon / "page-state.dat").read_text(encoding="utf-8").splitlines():
+        key, _, value = line.partition("=")
+        state[key] = value
+    assert state["view"] == "ReadingView"
+    assert state["uuid"] == DEFAULT_UUID
+    assert state["page"] == "3"
 
 
 def test_tracker_captures_current_book_when_reader_opens(device):
@@ -911,7 +977,7 @@ def test_tracker_captures_current_book_when_reader_opens(device):
         run_tracker(device)
 
     state = {}
-    for line in (device.addon / "page-state.txt").read_text(encoding="utf-8").splitlines():
+    for line in (device.addon / "page-state.dat").read_text(encoding="utf-8").splitlines():
         key, _, value = line.partition("=")
         state[key] = value
     assert state["view"] == "ReadingView"
@@ -923,7 +989,7 @@ def test_tracker_captures_current_book_when_reader_opens(device):
 
 def test_tracker_recaptures_book_when_restarted_in_reader(device):
     old_uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-    (device.addon / "page-state.txt").write_text(
+    (device.addon / "page-state.dat").write_text(
         "\n".join([
             "view=ReadingView",
             "page=12",
@@ -951,7 +1017,7 @@ def test_tracker_recaptures_book_when_restarted_in_reader(device):
         run_tracker(device)
 
     state = {}
-    for line in (device.addon / "page-state.txt").read_text(encoding="utf-8").splitlines():
+    for line in (device.addon / "page-state.dat").read_text(encoding="utf-8").splitlines():
         key, _, value = line.partition("=")
         state[key] = value
     assert state["view"] == "ReadingView"
@@ -965,7 +1031,7 @@ def test_tracker_recaptures_book_when_restarted_in_reader(device):
 
 
 def test_tracker_keeps_counters_when_restarted_on_same_book(device):
-    (device.addon / "page-state.txt").write_text(
+    (device.addon / "page-state.dat").write_text(
         "\n".join([
             "view=ReadingView",
             "page=12",
@@ -993,7 +1059,7 @@ def test_tracker_keeps_counters_when_restarted_on_same_book(device):
         run_tracker(device)
 
     state = {}
-    for line in (device.addon / "page-state.txt").read_text(encoding="utf-8").splitlines():
+    for line in (device.addon / "page-state.dat").read_text(encoding="utf-8").splitlines():
         key, _, value = line.partition("=")
         state[key] = value
     assert state["uuid"] == DEFAULT_UUID
@@ -1027,7 +1093,7 @@ def test_tracker_falls_back_when_bundled_sqlite_dies_with_sigill(device):
         run_tracker(device)
 
     state = {}
-    for line in (device.addon / "page-state.txt").read_text(encoding="utf-8").splitlines():
+    for line in (device.addon / "page-state.dat").read_text(encoding="utf-8").splitlines():
         key, _, value = line.partition("=")
         state[key] = value
     assert state["uuid"] == DEFAULT_UUID
@@ -1684,7 +1750,8 @@ def test_build_package_contains_runtime_files_and_init_script(tmp_path):
     assert expected_modes.keys() <= members.keys()
     for name, mode in expected_modes.items():
         assert members[name].mode & 0o777 == mode
-    assert not any("page-state" in name or "debug.txt" in name for name in members)
+    assert not any(name.endswith(".txt") for name in members)
+    assert not any("page-state" in name or "debug." in name for name in members)
 
 
 def test_on_animator_hook_starts_tracker_and_shows_stock_animation(tmp_path):

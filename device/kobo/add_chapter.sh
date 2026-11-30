@@ -18,8 +18,11 @@ DB="${KOBO_READER_DB:-/mnt/onboard/.kobo/KoboReader.sqlite}"
 SYSTEM_SQLITE_PATHS=${KOBO_SQLITE_SYSTEM_PATHS-/usr/bin/sqlite3 /usr/local/bin/sqlite3}
 BUNDLED_SQLITE="$ADDON_DIR/sqlite3-armv7"
 LOG="$ADDON_DIR/last-error.log"
-DEBUG_LOG="$ADDON_DIR/debug.txt"
-STATE_FILE="$ADDON_DIR/page-state.txt"
+DEBUG_LOG="$ADDON_DIR/debug.log"
+STATE_FILE="$ADDON_DIR/page-state.dat"
+LEGACY_DEBUG_LOG="$ADDON_DIR/debug.txt"
+LEGACY_STATE_FILE="$ADDON_DIR/page-state.txt"
+LEGACY_QUERY_OUT="$ADDON_DIR/current-book.txt"
 PIDFILE="$ADDON_DIR/track_page.pid"
 SQLITE_BIN=
 SQLITE_PYTHON=
@@ -38,6 +41,22 @@ connection.executescript(sys.argv[2])
 '
 
 mkdir -p "$ADDON_DIR" 2>/dev/null || true
+
+# Nickel indexes .txt files under .adds as books. Rename runtime files to
+# non-book extensions and drop legacy names so they stop appearing in the
+# library after an upgrade.
+migrate_runtime_files() {
+    if [ -f "$LEGACY_STATE_FILE" ]; then
+        [ -f "$STATE_FILE" ] || mv "$LEGACY_STATE_FILE" "$STATE_FILE" 2>/dev/null || true
+        rm -f "$LEGACY_STATE_FILE" 2>/dev/null || true
+    fi
+    if [ -f "$LEGACY_DEBUG_LOG" ]; then
+        [ -f "$DEBUG_LOG" ] || mv "$LEGACY_DEBUG_LOG" "$DEBUG_LOG" 2>/dev/null || true
+        rm -f "$LEGACY_DEBUG_LOG" 2>/dev/null || true
+    fi
+    rm -f "$LEGACY_QUERY_OUT" 2>/dev/null || true
+}
+migrate_runtime_files
 
 log() {
     printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>/dev/null || true
@@ -115,7 +134,7 @@ state_value() {
     sed -n "s/^$1=//p" "$STATE_FILE" 2>/dev/null | tail -n 1
 }
 
-# page-state.txt is only rewritten on view/page events. A live tracker keeps
+# page-state.dat is only rewritten on view/page events. A live tracker keeps
 # its ReadingView state valid through idle periods, so use its PID file rather
 # than treating "no recent page turn" as stale state.
 tracker_pid_alive() {
@@ -735,7 +754,7 @@ else
     QUERY="SELECT ContentID || char(10) || COALESCE(NULLIF(Title,''),NULLIF(BookTitle,''),'') || char(10) || COALESCE(ChapterIDBookmarked,'') FROM content WHERE ContentType=6 ORDER BY CASE WHEN ReadStatus=1 THEN 0 ELSE 1 END, COALESCE(DateLastRead,'') DESC LIMIT 1;"
 fi
 
-QUERY_OUT="$ADDON_DIR/current-book.txt"
+QUERY_OUT="$ADDON_DIR/current-book.tmp"
 : > "$QUERY_OUT" 2>/dev/null || fail "Could not write $QUERY_OUT"
 query_current_book > "$QUERY_OUT" 2>/dev/null || fail "Could not read KoboReader.sqlite"
 info=$(sed -n '1,$p' "$QUERY_OUT")
@@ -806,7 +825,7 @@ SQL
         execute_sql "$DIAG_QUERY" 2>/dev/null || true
     } >> "$DEBUG_LOG" 2>/dev/null || true
 
-    toast "Chapter debug written to debug.txt"
+    toast "Chapter debug written to debug.log"
     exit 0
 fi
 
