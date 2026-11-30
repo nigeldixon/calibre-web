@@ -12,7 +12,8 @@ ADDON_DIR="${KOBO_ADDON_DIR:-/mnt/onboard/.adds/calibre-web-chapters}"
 DB="${KOBO_READER_DB:-/mnt/onboard/.kobo/KoboReader.sqlite}"
 BUNDLED_SQLITE="$ADDON_DIR/sqlite3-armv7"
 SYSTEM_SQLITE_PATHS=${KOBO_SQLITE_SYSTEM_PATHS-/usr/bin/sqlite3 /usr/local/bin/sqlite3}
-STATE="$ADDON_DIR/page-state.txt"
+STATE="$ADDON_DIR/page-state.dat"
+LEGACY_STATE="$ADDON_DIR/page-state.txt"
 PIDFILE="$ADDON_DIR/track_page.pid"
 INIT_PIDFILE=${KOBO_TRACKER_INIT_PIDFILE:-/var/run/calibre-web-chapters.pid}
 LOG="$ADDON_DIR/tracker.log"
@@ -37,6 +38,17 @@ for row in connection.execute(sys.argv[2]):
 BOOK_QUERY="SELECT ContentID || char(10) || COALESCE(NULLIF(Title,''),NULLIF(BookTitle,''),'') FROM content WHERE ContentType=6 ORDER BY COALESCE(DateLastRead,'') DESC, CASE WHEN ReadStatus=1 THEN 0 ELSE 1 END LIMIT 1;"
 
 mkdir -p "$ADDON_DIR" 2>/dev/null || exit 1
+
+# Nickel indexes .txt files under .adds as books. Move the old state file to a
+# non-book extension and remove the legacy name so it disappears from the
+# library on the first start after an upgrade.
+migrate_runtime_files() {
+    if [ -f "$LEGACY_STATE" ]; then
+        [ -f "$STATE" ] || mv "$LEGACY_STATE" "$STATE" 2>/dev/null || true
+        rm -f "$LEGACY_STATE" 2>/dev/null || true
+    fi
+}
+migrate_runtime_files
 
 log() {
     printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>/dev/null || true

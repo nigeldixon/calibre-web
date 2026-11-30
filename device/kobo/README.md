@@ -70,7 +70,7 @@ mnt/onboard/.adds/calibre-web-chapters/track_page.sh    <- page tracker
 mnt/onboard/.adds/calibre-web-chapters/sqlite3-armv7    <- bundled SQLite CLI
 ```
 
-A `KoboRoot.tgz` overwrites the files it contains. Runtime files such as `debug.txt`, `last-error.log`, `tracker.log`, and `page-state.txt` are **not** included, so they survive redeploys. The NickelMenu filename is unique, so other NickelMenu config files are not overwritten.
+A `KoboRoot.tgz` overwrites the files it contains. Runtime files such as `debug.log`, `last-error.log`, `tracker.log`, and `page-state.dat` are **not** included, so they survive redeploys. Runtime files deliberately use non-book extensions so Nickel does not list them as books; legacy `.txt` files are removed on first start after an upgrade. The NickelMenu filename is unique, so other NickelMenu config files are not overwritten.
 
 Kobo's `rcS` calls `/etc/init.d/on-animator.sh` on every boot, so the package
 replaces that script with a wrapper that starts the tracker and then shows the
@@ -91,7 +91,7 @@ Diagnostic and fallback entries are present but commented out in `.adds/nm/calib
 
 - Add chapter mark from the main menu (uses the most recently read book).
 - Add chapter in browser mode from the reader or selection menu.
-- Add chapter debug / reader debug (write `debug.txt` without showing a dialog).
+- Add chapter debug / reader debug (write `debug.log` without showing a dialog).
 - Browser menu → **Quit** (needed on firmware 4.23+ to leave the browser).
 - Start chapter tracker (normally unnecessary; the init script starts it at boot).
 - Reload page tracker (useful after copying a new `track_page.sh`).
@@ -140,7 +140,7 @@ browser's own Close control when the fire-and-forget result page appears.
 No SSH is needed. Mount the Kobo over USB and inspect:
 
 ```text
-.adds/calibre-web-chapters/page-state.txt
+.adds/calibre-web-chapters/page-state.dat
 ```
 
 While reading, it should contain something like:
@@ -158,13 +158,13 @@ updated=1764223800
 
 The UUID and title are captured when Nickel opens the reader, so the launcher does not have to guess the current book from `ReadStatus`/`DateLastRead`. A page change updates `page`, and `max_page` tracks the current chapter. A KEPUB chapter change normally returns to page 1 from the chapter's high page, which increments `resets`. The launcher combines that with `KoboReader.sqlite` to choose the chapter file.
 
-For more detail, uncomment one of the debug menu entries, reboot, and run it. **Add chapter (debug)** writes `/mnt/onboard/.adds/calibre-web-chapters/debug.txt` containing the device architecture, selected SQLite reader, parsed endpoint, UUID, title, final URL, and tracker state. Copy that file off the device when reporting an issue.
+For more detail, uncomment one of the debug menu entries, reboot, and run it. **Add chapter (debug)** writes `/mnt/onboard/.adds/calibre-web-chapters/debug.log` containing the device architecture, selected SQLite reader, parsed endpoint, UUID, title, final URL, and tracker state. Copy that file off the device when reporting an issue.
 
 You can also run the launcher manually over SSH/telnet:
 
 ```sh
 sh /mnt/onboard/.adds/calibre-web-chapters/add_chapter.sh --debug
-cat /mnt/onboard/.adds/calibre-web-chapters/debug.txt
+cat /mnt/onboard/.adds/calibre-web-chapters/debug.log
 ```
 
 Errors are appended to `last-error.log` in the same folder and also shown as a toast. Tracker errors go to `tracker.log`.
