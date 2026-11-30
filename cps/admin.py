@@ -958,6 +958,7 @@ def ajax_pathchooser():
 
 def do_full_kobo_sync(userid):
     count = ub.session.query(ub.KoboSyncedBooks).filter(userid == ub.KoboSyncedBooks.user_id).delete()
+    ub.rotate_kobo_sync_id(userid)
     message = _("{} sync entries deleted").format(count)
     ub.session_commit(message)
     return make_response(jsonify(type="success", message=message))

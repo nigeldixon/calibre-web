@@ -114,12 +114,15 @@ def generate_auth_token(user_id):
         if 'KEPUB' not in formats and config.config_kepubifypath and 'EPUB' in formats:
             helper.convert_book_format(book.id, config.config_calibre_dir, 'EPUB', 'KEPUB', current_user.name)
 
-    return render_title_template(
+    response = render_title_template(
         "generate_kobo_auth_url.html",
         title=_("Kobo Setup"),
         auth_token=auth_token.auth_token,
         warning=warning
     )
+    if hasattr(response, "headers"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @kobo_auth.route("/deleteauthtoken/<int:user_id>", methods=["POST"])

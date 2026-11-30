@@ -257,6 +257,10 @@ class User(UserBase, Base):
     remote_auth_token = relationship('RemoteAuthToken', backref='user', lazy='dynamic')
     view_settings = Column(JSON, default={})
     kobo_only_shelves_sync = Column(Integer, default=0)
+    # Identifies the sync session issued by this installation for this user.
+    # A device token without this value (or with an old one after a forced full
+    # sync) is treated as foreign and gets exactly one full resync.
+    kobo_sync_id = Column(String, default=lambda: uuid.uuid4().hex)
 
 
 if oauth_support:
@@ -639,6 +643,22 @@ def migrate_kobo_pending_redownload_table(engine, _session):
             trans.commit()
 
 
+def migrate_user_kobo_sync_id_table(engine, _session):
+    try:
+        _session.query(exists().where(User.kobo_sync_id)).scalar()
+        _session.commit()
+    except exc.OperationalError:  # Existing installs predate sync IDs
+        with engine.connect() as conn:
+            trans = conn.begin()
+            conn.execute(text("ALTER TABLE user ADD column 'kobo_sync_id' String"))
+            for user_id in conn.execute(text("SELECT id FROM user")).scalars():
+                conn.execute(
+                    text("UPDATE user SET kobo_sync_id = :sync_id WHERE id = :user_id"),
+                    {"sync_id": uuid.uuid4().hex, "user_id": user_id},
+                )
+            trans.commit()
+
+
 # Migrate database to current version, has to be updated after every database change. Currently, migration from
 # maybe 4/5 versions back to current should work.
 # Migration is done by checking if relevant columns are existing, and then adding rows with SQL commands
@@ -649,6 +669,7 @@ def migrate_Database(_session):
     migrate_user_session_table(engine, _session)
     migrate_remote_auth_token_table(engine, _session)
     migrate_kobo_pending_redownload_table(engine, _session)
+    migrate_user_kobo_sync_id_table(engine, _session)
 
 
 def clean_database(_session):
@@ -806,3 +827,13 @@ def session_commit(success=None, _session=None):
         s.rollback()
         log.error_or_exception(e)
     return ""
+
+
+def rotate_kobo_sync_id(user_id, _session=None):
+    """Rotate the user's Kobo sync identity; caller commits the session."""
+    s = _session if _session else session
+    user = s.query(User).filter(User.id == user_id).first()
+    if user is None:
+        return ""
+    user.kobo_sync_id = uuid.uuid4().hex
+    return user.kobo_sync_id
