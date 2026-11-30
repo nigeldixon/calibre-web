@@ -67,6 +67,7 @@ from .kobo_auth import requires_kobo_auth, get_auth_token
 
 KOBO_FORMATS = {"KEPUB": ["KEPUB"], "EPUB": ["EPUB3", "EPUB"]}
 KOBO_STOREAPI_URL = "https://storeapi.kobo.com"
+SYNC_TOKEN_HEADER = SyncToken.SyncToken.SYNC_TOKEN_HEADER  # nosec
 
 
 def pending_redownload_device_key():
@@ -278,8 +279,20 @@ def HandleSyncRequest():
     if not current_user.role_download():
         log.info("Users need download permissions for syncing library to Kobo reader")
         return abort(403)
+    request_token = request.headers.get(SYNC_TOKEN_HEADER, "")
     sync_token = SyncToken.SyncToken.from_headers(request.headers)
-    reset_foreign_sync_token(sync_token)
+    device_key = pending_redownload_device_key()
+    # Nickel keeps replaying the token that started a continue sequence. A saved
+    # response token proves this continuation was issued by this installation,
+    # even when the replayed token itself came from another sync session.
+    continued = kobo_sync_status.continuation_token(device_key, request_token)
+    if continued:
+        sync_token = SyncToken.SyncToken.from_headers(
+            {SYNC_TOKEN_HEADER: continued})
+    elif reset_foreign_sync_token(sync_token):
+        # The old cursor belongs to another sync session, so any page saved
+        # for this device must not be reused.
+        kobo_sync_status.clear_continuation_tokens(device_key)
     log.info("Kobo library sync request received")
     log.debug("SyncToken: {}".format(sync_token))
     log.debug("Download link format {}".format(get_download_url_for_book('[bookid]', '[bookformat]')))
@@ -296,7 +309,7 @@ def HandleSyncRequest():
     # We reload the book database so that the user gets a fresh view of the library
     # in case of external changes (e.g: adding a book through Calibre).
     calibre_db.reconnect_db(config, ub.app_DB_path)
-    pending_device = pending_redownload_device_key()
+    pending_device = device_key
     pending_ids = kobo_sync_status.pending_redownload_ids(pending_device)
 
     only_kobo_shelves = current_user.kobo_only_shelves_sync
@@ -551,7 +564,11 @@ def HandleSyncRequest():
     if not defer_new_entitlements:
         sync_token.reading_state_last_modified = new_reading_state_last_modified
 
-    return generate_sync_response(sync_token, sync_results, cont_sync)
+    response = generate_sync_response(sync_token, sync_results, cont_sync)
+    headers = getattr(response, "headers", {})
+    kobo_sync_status.save_continuation_token(
+        device_key, request_token, headers.get(SYNC_TOKEN_HEADER, ""))
+    return response
 
 
 def generate_sync_response(sync_token, sync_results, set_cont=False):
