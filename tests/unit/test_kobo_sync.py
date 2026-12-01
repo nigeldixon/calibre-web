@@ -1,4 +1,5 @@
 """Regression tests for the Kobo sync changes."""
+import json
 import os
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import scoped_session, sessionmaker
 from sqlalchemy.sql.expression import column
 
-from cps import admin, kobo, kobo_auth, kobo_sync_status, ub
+from cps import admin, db, kobo, kobo_auth, kobo_sync_status, ub
 from cps.services import SyncToken as SyncTokenService
 
 
@@ -2406,3 +2407,152 @@ def test_sync_batches_new_entitlements_and_skips_duplicate_formats(monkeypatch, 
     assert token.books_last_modified == datetime(2024, 1, 8)
     assert token.books_last_created == datetime(2024, 1, 8)
     assert token.reading_state_last_modified == datetime(2024, 1, 8)
+
+
+def test_store_book_ids_collects_ids_from_every_supported_field():
+    item = {
+        "NewEntitlement": {
+            "BookEntitlement": {
+                "Id": "Entitlement-GUID",
+                "RevisionId": "Revision-1",
+                "CrossRevisionId": "Cross-1",
+            },
+            "BookMetadata": {
+                "EntitlementId": "Metadata-Entitlement",
+                "RevisionId": "Metadata-Revision",
+                "CrossRevisionId": "Metadata-Cross",
+                "WorkId": "Work-1",
+                "ExternalIds": [
+                    {"Name": "ISBN", "Value": "978-1"},
+                    "bare-id",
+                ],
+            },
+        }
+    }
+
+    assert kobo._store_book_ids(item) == {
+        "entitlement-guid",
+        "revision-1",
+        "cross-1",
+        "metadata-entitlement",
+        "metadata-revision",
+        "metadata-cross",
+        "work-1",
+        "978-1",
+        "bare-id",
+    }
+
+
+def test_store_book_ids_handles_reading_state_and_malformed_items():
+    assert kobo._store_book_ids(
+        {"ChangedReadingState": {"ReadingState": {"EntitlementId": "Store-GUID"}}}
+    ) == {"store-guid"}
+    assert kobo._store_book_ids("not-a-dict") == set()
+    assert kobo._store_book_ids({"NewEntitlement": "not-a-dict"}) == set()
+
+
+def test_filter_duplicate_store_results_keeps_unmapped_books():
+    store_results = [
+        {
+            "NewEntitlement": {
+                "BookEntitlement": {"Id": "Store-GUID"},
+                "BookMetadata": {"Title": "Already in the library"},
+            }
+        },
+        {
+            "ChangedProductMetadata": {
+                "BookMetadata": {"Title": "Only in the store", "WorkId": "other-work"}
+            }
+        },
+        {"ChangedReadingState": {"ReadingState": {"EntitlementId": "store-guid"}}},
+        "not-an-entitlement",
+    ]
+
+    assert kobo._filter_duplicate_store_results(store_results, set()) is store_results
+
+    filtered = kobo._filter_duplicate_store_results(store_results, {"store-guid"})
+    assert filtered == [store_results[1], "not-an-entitlement"]
+
+
+def test_filter_duplicate_store_results_matches_external_ids():
+    store_results = [
+        {
+            "NewEntitlement": {
+                "BookEntitlement": {"Id": "some-store-id"},
+                "BookMetadata": {
+                    "Title": "Mapped by ISBN",
+                    "ExternalIds": [{"Name": "ISBN", "Value": "978-1"}],
+                },
+            }
+        }
+    ]
+
+    assert kobo._filter_duplicate_store_results(store_results, {"978-1"}) == []
+
+
+def test_local_kobo_identifier_values_reads_kobo_type_case_insensitively(monkeypatch):
+    engine = create_engine("sqlite://")
+    db.Base.metadata.create_all(engine, tables=[db.Identifiers.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    session.add_all([
+        db.Identifiers("Store-GUID", "KOBO", 1),
+        db.Identifiers("Some-ISBN", "isbn", 1),
+    ])
+    session.commit()
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=session))
+
+    assert kobo._local_kobo_identifier_values() == {"store-guid"}
+    session.remove()
+
+
+def test_local_kobo_identifier_values_returns_empty_set_on_database_error(monkeypatch):
+    class BrokenSession:
+        def query(self, *args):
+            raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=BrokenSession()))
+
+    assert kobo._local_kobo_identifier_values() == set()
+
+
+def test_generate_sync_response_suppresses_store_books_mapped_to_the_library(monkeypatch, app):
+    store_results = [
+        {
+            "NewEntitlement": {
+                "BookEntitlement": {"Id": "Store-GUID"},
+                "BookMetadata": {"Title": "Duplicate"},
+            }
+        },
+        {
+            "NewEntitlement": {
+                "BookEntitlement": {"Id": "store-only-guid"},
+                "BookMetadata": {"Title": "Store only"},
+            }
+        },
+    ]
+    store_response = SimpleNamespace(
+        headers={
+            "x-kobo-synctoken": "store-token",
+            "x-kobo-sync": "continue",
+            "x-kobo-sync-mode": "incremental",
+            "x-kobo-recent-reads": "recent",
+        },
+        json=lambda: store_results,
+    )
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda token: store_response)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(
+            query=lambda *args: RecordingQuery(rows=[("store-guid",)]))))
+
+    token = SyncTokenService.SyncToken()
+    with app.app_context():
+        response = kobo.generate_sync_response(token, [{"Local": True}])
+
+    payload = json.loads(response.get_data(as_text=True))
+    assert payload == [{"Local": True}, store_results[1]]
+    # The store cursor must still advance even though its duplicate was dropped.
+    assert token.raw_kobo_store_token == "store-token"
+    assert response.headers["x-kobo-sync"] == "continue"
+    assert response.headers["x-kobo-sync-mode"] == "incremental"
+    assert response.headers["x-kobo-recent-reads"] == "recent"

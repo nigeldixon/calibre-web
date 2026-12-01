@@ -67,6 +67,15 @@ from .kobo_auth import requires_kobo_auth, get_auth_token
 
 KOBO_FORMATS = {"KEPUB": ["KEPUB"], "EPUB": ["EPUB3", "EPUB"]}
 KOBO_STOREAPI_URL = "https://storeapi.kobo.com"
+# Identifier type used to link a local Calibre book to the same book in the
+# Kobo store. The column collation is NOCASE, so "kobo" and "KOBO" are equal.
+KOBO_IDENTIFIER_TYPE = "kobo"
+_STORE_BOOK_WRAPPER_KEYS = (
+    "NewEntitlement",
+    "ChangedEntitlement",
+    "DeletedEntitlement",
+    "ChangedProductMetadata",
+)
 SYNC_TOKEN_HEADER = SyncToken.SyncToken.SYNC_TOKEN_HEADER  # nosec
 
 
@@ -632,6 +641,129 @@ def HandleSyncRequest():
     return response
 
 
+def _normalize_kobo_id(value):
+    """Normalize a Kobo ID for case-insensitive comparison."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower()
+    return value or None
+
+
+def _local_kobo_identifier_values():
+    """Kobo IDs already mapped to books in the local Calibre library.
+
+    A local book is linked to its Kobo store counterpart by adding an
+    identifier of type ``kobo`` whose value is one of the IDs the store uses
+    for that book.
+    """
+    try:
+        rows = (calibre_db.session.query(db.Identifiers.val)
+                .filter(func.lower(db.Identifiers.type) == KOBO_IDENTIFIER_TYPE)
+                .all())
+    except Exception as exc:
+        log.error_or_exception("Failed to read local Kobo identifiers: {}".format(exc))
+        return set()
+
+    values = set()
+    for row in rows:
+        value = _normalize_kobo_id(row[0])
+        if value:
+            values.add(value)
+    return values
+
+
+def _add_store_id(ids, value):
+    value = _normalize_kobo_id(value)
+    if value:
+        ids.add(value)
+
+
+def _add_store_entitlement_ids(ids, entitlement):
+    if not isinstance(entitlement, dict):
+        return
+    for key in ("Id", "RevisionId", "CrossRevisionId"):
+        _add_store_id(ids, entitlement.get(key))
+
+
+def _add_store_metadata_ids(ids, metadata):
+    if not isinstance(metadata, dict):
+        return
+    for key in ("EntitlementId", "RevisionId", "CrossRevisionId", "WorkId"):
+        _add_store_id(ids, metadata.get(key))
+
+    external_ids = metadata.get("ExternalIds")
+    if isinstance(external_ids, list):
+        for external in external_ids:
+            if isinstance(external, dict):
+                _add_store_id(ids, external.get("Value"))
+            else:
+                _add_store_id(ids, external)
+    elif isinstance(external_ids, dict):
+        for value in external_ids.values():
+            _add_store_id(ids, value)
+
+
+def _store_book_ids(item):
+    """Collect every ID a Kobo store sync item uses for its book."""
+    if not isinstance(item, dict):
+        return set()
+
+    ids = set()
+    for key in _STORE_BOOK_WRAPPER_KEYS:
+        payload = item.get(key)
+        if not isinstance(payload, dict):
+            continue
+        _add_store_entitlement_ids(ids, payload.get("BookEntitlement"))
+        _add_store_metadata_ids(ids, payload.get("BookMetadata"))
+        # A few store commands put the IDs directly on the wrapper instead of
+        # nesting them under BookEntitlement/BookMetadata.
+        _add_store_entitlement_ids(ids, payload)
+        _add_store_metadata_ids(ids, payload)
+
+    reading_state = item.get("ChangedReadingState")
+    if isinstance(reading_state, dict):
+        state = reading_state.get("ReadingState")
+        if isinstance(state, dict):
+            _add_store_id(ids, state.get("EntitlementId"))
+    return ids
+
+
+def _store_item_title(item):
+    if not isinstance(item, dict):
+        return "?"
+    for key in _STORE_BOOK_WRAPPER_KEYS:
+        payload = item.get(key)
+        if not isinstance(payload, dict):
+            continue
+        metadata = payload.get("BookMetadata")
+        if isinstance(metadata, dict):
+            title = metadata.get("Title")
+            if isinstance(title, str) and title.strip():
+                return title.strip()
+    return "?"
+
+
+def _filter_duplicate_store_results(store_results, local_ids):
+    """Drop store books that are already mapped to a local library book.
+
+    The local copy wins, so the store entitlement is not forwarded to the
+    device and the same book does not appear twice.
+    """
+    if not local_ids or not isinstance(store_results, (list, tuple)):
+        return store_results
+
+    filtered = []
+    for item in store_results:
+        duplicate_ids = _store_book_ids(item) & local_ids
+        if not duplicate_ids:
+            filtered.append(item)
+            continue
+        log.debug(
+            "Kobo: not forwarding store book '%s'; it is already in the local library",
+            _store_item_title(item))
+    return filtered
+
+
 def generate_sync_response(sync_token, sync_results, set_cont=False):
     extra_headers = {}
     if config.config_kobo_proxy and not set_cont:
@@ -640,6 +772,8 @@ def generate_sync_response(sync_token, sync_results, set_cont=False):
             store_response = make_request_to_kobo_store(sync_token)
 
             store_sync_results = store_response.json()
+            store_sync_results = _filter_duplicate_store_results(
+                store_sync_results, _local_kobo_identifier_values())
             sync_results += store_sync_results
             sync_token.merge_from_store_response(store_response)
             extra_headers["x-kobo-sync"] = store_response.headers.get("x-kobo-sync")
