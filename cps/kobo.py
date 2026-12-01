@@ -2286,6 +2286,80 @@ def handle_getests():
         return make_response(jsonify({"Result": "Success", "TestKey": testkey, "Tests": {}}))
 
 
+def _kobo_store_identifier_for_book(book):
+    """Return a mapped Kobo store identifier for a local book, or None."""
+    if not book:
+        return None
+    try:
+        row = (calibre_db.session.query(db.Identifiers.val)
+               .filter(db.Identifiers.book == book.id)
+               .filter(func.lower(db.Identifiers.type) == KOBO_IDENTIFIER_TYPE)
+               .order_by(db.Identifiers.id)
+               .first())
+    except Exception as exc:
+        log.debug("Failed to read Kobo store identifier for book %s: %s", book.id, exc)
+        return None
+    if not row:
+        return None
+    value = row[0]
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _proxy_mapped_kobo_product_request(product_id):
+    """Proxy product requests to the mapped Kobo store ID when available.
+
+    When a local book is linked to a Kobo store book via a ``kobo``
+    identifier, product-related requests such as next-read and
+    recommendations should use the store ID so Kobo can return the store
+    edition's recommendations.
+    """
+    if not config.config_kobo_proxy or not product_id:
+        return None
+
+    path = request.path.rstrip("/")
+    if not path.endswith(("/recommendations", "/nextread", "/related")):
+        return None
+
+    book = calibre_db.get_book_by_uuid(product_id)
+    store_id = _kobo_store_identifier_for_book(book)
+    if not store_id or store_id == product_id:
+        return None
+
+    store_url = get_store_url_for_current_request()
+    product_segment = "/" + product_id
+    if store_url.endswith(product_segment):
+        store_url = store_url[:-len(product_segment)] + "/" + store_id
+    elif product_segment + "/" in store_url:
+        store_url = store_url.replace(product_segment + "/", "/" + store_id + "/", 1)
+    else:
+        return None
+    outgoing_headers = Headers(request.headers)
+    outgoing_headers.remove("Host")
+    try:
+        store_response = requests.request(
+            method=request.method,
+            url=store_url,
+            headers=outgoing_headers,
+            data=request.get_data(),
+            allow_redirects=False,
+            timeout=(2, 10),
+        )
+    except Exception as ex:
+        log.error_or_exception(
+            "Failed to proxy mapped Kobo product request for {}: {}".format(product_id, ex))
+        return make_response(jsonify({}))
+
+    response_headers = store_response.headers
+    for header_key in CONNECTION_SPECIFIC_HEADERS:
+        try:
+            del response_headers[header_key]
+        except KeyError:
+            pass
+    return make_response(
+        store_response.content, store_response.status_code, response_headers.items()
+    )
+
+
 @csrf.exempt
 @kobo.route("/v1/products/<dummy>/prices", methods=["GET", "POST"])
 @kobo.route("/v1/products/<dummy>/recommendations", methods=["GET", "POST"])
@@ -2308,6 +2382,10 @@ def HandleProductsRequest(dummy=None):
     [limiter.limiter.clear(limit.limit, *limit.request_args) for limit in limiter.current_limits]
     log.debug("Unimplemented Products Request received: %s (request is forwarded to kobo if configured)",
               request.base_url)
+    if dummy:
+        mapped_response = _proxy_mapped_kobo_product_request(dummy)
+        if mapped_response is not None:
+            return mapped_response
     return redirect_or_proxy_request()
 
 

@@ -3,6 +3,7 @@ import json
 import os
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 from sqlalchemy import create_engine, inspect, text
@@ -2682,3 +2683,64 @@ def test_generate_sync_response_keeps_store_book_when_local_copy_is_not_syncable
     # Only the mapped book that can actually reach the device is suppressed.
     assert payload == [{"Local": True}, store_results[1]]
     session.remove()
+
+
+def test_kobo_store_identifier_for_book_reads_mapped_identifier(monkeypatch):
+    class IdentifierQuery(RecordingQuery):
+        def first(self):
+            return self.rows[0] if self.rows else None
+
+    query = IdentifierQuery(rows=[("store-guid",)])
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: query)))
+
+    assert kobo._kobo_store_identifier_for_book(SimpleNamespace(id=12)) == "store-guid"
+    assert kobo._kobo_store_identifier_for_book(None) is None
+
+
+def test_proxy_mapped_kobo_product_request_rewrites_nextread_store_id(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    book = SimpleNamespace(id=12)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        get_book_by_uuid=lambda uuid: book if uuid == "local-uuid" else None))
+    monkeypatch.setattr(kobo, "_kobo_store_identifier_for_book", lambda book: "store-guid")
+
+    store_response = SimpleNamespace(
+        content=b'{"Product": "recommendations"}',
+        status_code=201,
+        headers={"Content-Type": "application/json", "connection": "keep-alive"},
+    )
+    request_call = Mock(return_value=store_response)
+
+    with app.test_request_context(
+        "/kobo/token/v1/products/local-uuid/nextread?token=abc",
+        method="POST",
+        data=b'{"Count": 5}',
+        headers={"X-Kobo-DeviceId": "device-1"},
+    ):
+        with patch.object(kobo.requests, "request", request_call):
+            response = kobo._proxy_mapped_kobo_product_request("local-uuid")
+
+    assert response.status_code == 201
+    assert response.get_data() == b'{"Product": "recommendations"}'
+    assert "connection" not in {key.lower() for key, _ in response.headers}
+    assert request_call.call_count == 1
+    args, kwargs = request_call.call_args
+    assert kwargs["method"] == "POST"
+    assert kwargs["url"] == "https://storeapi.kobo.com/v1/products/store-guid/nextread?token=abc"
+    assert kwargs["data"] == b'{"Count": 5}'
+    assert kwargs["headers"]["X-Kobo-DeviceId"] == "device-1"
+
+
+def test_handle_products_request_falls_back_without_mapping(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        get_book_by_uuid=lambda uuid: None))
+    fallback = Mock(return_value="proxied")
+    monkeypatch.setattr(kobo, "redirect_or_proxy_request", fallback)
+
+    with app.test_request_context(
+        "/kobo/token/v1/products/local-uuid/recommendations", method="POST"
+    ):
+        assert _unwrap(kobo.HandleProductsRequest)("local-uuid") == "proxied"
+    assert fallback.call_count == 1
