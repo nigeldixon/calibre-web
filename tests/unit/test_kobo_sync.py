@@ -2500,6 +2500,7 @@ def test_local_kobo_identifier_values_reads_kobo_type_case_insensitively(monkeyp
     ])
     session.commit()
     monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=session))
+    monkeypatch.setattr(kobo, "_kobo_sync_eligible_book_ids", lambda: {1})
 
     assert kobo._local_kobo_identifier_values() == {"store-guid"}
     session.remove()
@@ -2513,6 +2514,79 @@ def test_local_kobo_identifier_values_returns_empty_set_on_database_error(monkey
     monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=BrokenSession()))
 
     assert kobo._local_kobo_identifier_values() == set()
+
+
+def test_local_kobo_identifier_values_ignores_ineligible_books(monkeypatch):
+    engine = create_engine("sqlite://")
+    db.Base.metadata.create_all(engine, tables=[db.Identifiers.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    session.add_all([
+        db.Identifiers("syncable-guid", "kobo", 1),
+        db.Identifiers("hidden-guid", "KOBO", 2),
+    ])
+    session.commit()
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=session))
+    monkeypatch.setattr(kobo, "_kobo_sync_eligible_book_ids", lambda: {1})
+
+    assert kobo._local_kobo_identifier_values() == {"syncable-guid"}
+    session.remove()
+
+
+def test_kobo_sync_eligible_book_ids_applies_user_filters(monkeypatch):
+    books_model = SimpleNamespace(id=column("books.id"))
+    data_model = SimpleNamespace(format=column("data.format"))
+    shelf_link = SimpleNamespace(book_id=column("shelf_link.book_id"))
+    shelf_model = SimpleNamespace(
+        user_id=column("shelf.user_id"),
+        kobo_sync=column("shelf.kobo_sync"),
+    )
+    common_filters_calls = []
+    query = RecordingQuery(rows=[(11,), (12,)])
+    monkeypatch.setattr(
+        kobo, "current_user", SimpleNamespace(id=7, kobo_only_shelves_sync=1))
+    monkeypatch.setattr(kobo, "db", SimpleNamespace(
+        Books=books_model, Data=data_model))
+    monkeypatch.setattr(kobo, "ub", SimpleNamespace(
+        BookShelf=shelf_link, Shelf=shelf_model))
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: query),
+        common_filters=lambda **kwargs: (
+            common_filters_calls.append(kwargs) or column("common_filter")),
+    ))
+
+    assert kobo._kobo_sync_eligible_book_ids() == {11, 12}
+    assert common_filters_calls == [{"allow_show_archived": True}]
+    assert data_model in query.joins
+    assert shelf_link in query.joins
+    assert shelf_model in query.joins
+    assert any("shelf.user_id" in str(f) for f in query.filters)
+    assert any("shelf.kobo_sync" in str(f) for f in query.filters)
+
+
+def test_kobo_sync_eligible_book_ids_without_shelf_filter(monkeypatch):
+    books_model = SimpleNamespace(id=column("books.id"))
+    data_model = SimpleNamespace(format=column("data.format"))
+    shelf_link = SimpleNamespace(book_id=column("shelf_link.book_id"))
+    shelf_model = SimpleNamespace(
+        user_id=column("shelf.user_id"),
+        kobo_sync=column("shelf.kobo_sync"),
+    )
+    query = RecordingQuery(rows=[(21,)])
+    monkeypatch.setattr(
+        kobo, "current_user", SimpleNamespace(id=7, kobo_only_shelves_sync=0))
+    monkeypatch.setattr(kobo, "db", SimpleNamespace(
+        Books=books_model, Data=data_model))
+    monkeypatch.setattr(kobo, "ub", SimpleNamespace(
+        BookShelf=shelf_link, Shelf=shelf_model))
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: query),
+        common_filters=lambda **kwargs: column("common_filter"),
+    ))
+
+    assert kobo._kobo_sync_eligible_book_ids() == {21}
+    assert data_model in query.joins
+    assert shelf_link not in query.joins
+    assert shelf_model not in query.joins
 
 
 def test_generate_sync_response_suppresses_store_books_mapped_to_the_library(monkeypatch, app):
@@ -2539,11 +2613,15 @@ def test_generate_sync_response_suppresses_store_books_mapped_to_the_library(mon
         },
         json=lambda: store_results,
     )
+    engine = create_engine("sqlite://")
+    db.Base.metadata.create_all(engine, tables=[db.Identifiers.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    session.add(db.Identifiers("Store-GUID", "kobo", 1))
+    session.commit()
     monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
     monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda token: store_response)
-    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
-        session=SimpleNamespace(
-            query=lambda *args: RecordingQuery(rows=[("store-guid",)]))))
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=session))
+    monkeypatch.setattr(kobo, "_kobo_sync_eligible_book_ids", lambda: {1})
 
     token = SyncTokenService.SyncToken()
     with app.app_context():
@@ -2556,3 +2634,51 @@ def test_generate_sync_response_suppresses_store_books_mapped_to_the_library(mon
     assert response.headers["x-kobo-sync"] == "continue"
     assert response.headers["x-kobo-sync-mode"] == "incremental"
     assert response.headers["x-kobo-recent-reads"] == "recent"
+    session.remove()
+
+
+def test_generate_sync_response_keeps_store_book_when_local_copy_is_not_syncable(monkeypatch, app):
+    store_results = [
+        {
+            "NewEntitlement": {
+                "BookEntitlement": {"Id": "eligible-guid"},
+                "BookMetadata": {"Title": "Mapped to syncable local book"},
+            }
+        },
+        {
+            "NewEntitlement": {
+                "BookEntitlement": {"Id": "hidden-guid"},
+                "BookMetadata": {"Title": "Mapped to hidden local book"},
+            }
+        },
+    ]
+    store_response = SimpleNamespace(
+        headers={
+            "x-kobo-synctoken": "store-token",
+            "x-kobo-sync": "continue",
+            "x-kobo-sync-mode": "incremental",
+            "x-kobo-recent-reads": "recent",
+        },
+        json=lambda: store_results,
+    )
+    engine = create_engine("sqlite://")
+    db.Base.metadata.create_all(engine, tables=[db.Identifiers.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    session.add_all([
+        db.Identifiers("eligible-guid", "kobo", 1),
+        db.Identifiers("hidden-guid", "kobo", 2),
+    ])
+    session.commit()
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda token: store_response)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=session))
+    monkeypatch.setattr(kobo, "_kobo_sync_eligible_book_ids", lambda: {1})
+
+    token = SyncTokenService.SyncToken()
+    with app.app_context():
+        response = kobo.generate_sync_response(token, [{"Local": True}])
+
+    payload = json.loads(response.get_data(as_text=True))
+    # Only the mapped book that can actually reach the device is suppressed.
+    assert payload == [{"Local": True}, store_results[1]]
+    session.remove()

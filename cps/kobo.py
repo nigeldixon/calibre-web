@@ -649,19 +649,41 @@ def _normalize_kobo_id(value):
     return value or None
 
 
+def _kobo_sync_eligible_book_ids():
+    """Local book IDs that can actually be offered to the current Kobo user.
+
+    This mirrors the format, visibility and shelf filters used for local sync
+    results. A store item must only be suppressed when the mapped local book
+    can reach the device; otherwise the user would lose access to it entirely.
+    """
+    query = (calibre_db.session.query(db.Books.id)
+             .join(db.Data)
+             .filter(db.Data.format.in_(KOBO_FORMATS))
+             .filter(calibre_db.common_filters(allow_show_archived=True)))
+    if getattr(current_user, "kobo_only_shelves_sync", False):
+        query = (query.join(ub.BookShelf, db.Books.id == ub.BookShelf.book_id)
+                      .join(ub.Shelf)
+                      .filter(ub.Shelf.user_id == current_user.id)
+                      .filter(ub.Shelf.kobo_sync))
+    return {row[0] for row in query.all()}
+
+
 def _local_kobo_identifier_values():
-    """Kobo IDs already mapped to books in the local Calibre library.
+    """Kobo IDs mapped to local books that this Kobo user can sync.
 
     A local book is linked to its Kobo store counterpart by adding an
     identifier of type ``kobo`` whose value is one of the IDs the store uses
-    for that book.
+    for that book. Only identifiers on locally syncable books count, so a
+    store copy is never suppressed without a local replacement.
     """
     try:
+        eligible_book_ids = _kobo_sync_eligible_book_ids()
         rows = (calibre_db.session.query(db.Identifiers.val)
                 .filter(func.lower(db.Identifiers.type) == KOBO_IDENTIFIER_TYPE)
+                .filter(db.Identifiers.book.in_(eligible_book_ids))
                 .all())
     except Exception as exc:
-        log.error_or_exception("Failed to read local Kobo identifiers: {}".format(exc))
+        log.error_or_exception("Failed to read syncable local Kobo identifiers: {}".format(exc))
         return set()
 
     values = set()
