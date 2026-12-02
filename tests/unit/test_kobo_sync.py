@@ -2450,6 +2450,15 @@ def test_store_book_ids_handles_reading_state_and_malformed_items():
     ) == {"store-guid"}
     assert kobo._store_book_ids("not-a-dict") == set()
     assert kobo._store_book_ids({"NewEntitlement": "not-a-dict"}) == set()
+    assert kobo._store_book_ids({
+        "NewEntitlement": {
+            "BookEntitlement": "not-a-dict",
+            "BookMetadata": {
+                "ExternalIds": {"ISBN": "978-1"},
+            },
+        }
+    }) == {"978-1"}
+    assert kobo._store_item_title("not-a-dict") == "?"
 
 
 def test_filter_duplicate_store_results_keeps_unmapped_books():
@@ -2698,6 +2707,24 @@ def test_kobo_store_identifier_for_book_reads_mapped_identifier(monkeypatch):
     assert kobo._kobo_store_identifier_for_book(None) is None
 
 
+def test_kobo_store_identifier_for_book_handles_missing_and_errors(monkeypatch):
+    class EmptyQuery(RecordingQuery):
+        def first(self):
+            return None
+
+    class BrokenQuery(RecordingQuery):
+        def first(self):
+            raise RuntimeError("db broken")
+
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: EmptyQuery())))
+    assert kobo._kobo_store_identifier_for_book(SimpleNamespace(id=12)) is None
+
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: BrokenQuery())))
+    assert kobo._kobo_store_identifier_for_book(SimpleNamespace(id=12)) is None
+
+
 def test_proxy_mapped_kobo_product_request_rewrites_nextread_store_id(monkeypatch, app):
     monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
     book = SimpleNamespace(id=12)
@@ -2724,12 +2751,61 @@ def test_proxy_mapped_kobo_product_request_rewrites_nextread_store_id(monkeypatc
     assert response.status_code == 201
     assert response.get_data() == b'{"Product": "recommendations"}'
     assert "connection" not in {key.lower() for key, _ in response.headers}
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
     assert request_call.call_count == 1
     args, kwargs = request_call.call_args
     assert kwargs["method"] == "POST"
     assert kwargs["url"] == "https://storeapi.kobo.com/v1/products/store-guid/nextread?token=abc"
     assert kwargs["data"] == b'{"Count": 5}'
     assert kwargs["headers"]["X-Kobo-DeviceId"] == "device-1"
+
+
+def test_proxy_mapped_kobo_product_request_rewrites_trailing_segment(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        get_book_by_uuid=lambda uuid: SimpleNamespace(id=12)))
+    monkeypatch.setattr(kobo, "_kobo_store_identifier_for_book", lambda book: "store-guid")
+    request_call = Mock(return_value=SimpleNamespace(
+        content=b"{}", status_code=200, headers={}))
+
+    with app.test_request_context("/kobo/token/v1/products/local-uuid/related"):
+        with patch.object(kobo.requests, "request", request_call):
+            response = kobo._proxy_mapped_kobo_product_request("local-uuid")
+
+    assert response.status_code == 200
+    assert request_call.call_args.kwargs["url"].endswith("/v1/products/store-guid/related")
+
+
+def test_proxy_mapped_kobo_product_request_guardrails(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", False, raising=False)
+    with app.test_request_context("/kobo/token/v1/products/local-uuid/nextread"):
+        assert kobo._proxy_mapped_kobo_product_request("local-uuid") is None
+
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        get_book_by_uuid=lambda uuid: SimpleNamespace(id=12)))
+    monkeypatch.setattr(kobo, "_kobo_store_identifier_for_book", lambda book: "store-guid")
+
+    with app.test_request_context("/kobo/token/v1/products/local-uuid/prices"):
+        assert kobo._proxy_mapped_kobo_product_request("local-uuid") is None
+
+    monkeypatch.setattr(kobo, "get_store_url_for_current_request", lambda: "https://storeapi.kobo.com/v1/products/other/nextread")
+    with app.test_request_context("/kobo/token/v1/products/local-uuid/nextread"):
+        assert kobo._proxy_mapped_kobo_product_request("local-uuid") is None
+
+
+def test_proxy_mapped_kobo_product_request_returns_empty_on_store_error(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        get_book_by_uuid=lambda uuid: SimpleNamespace(id=12)))
+    monkeypatch.setattr(kobo, "_kobo_store_identifier_for_book", lambda book: "store-guid")
+
+    with app.test_request_context("/kobo/token/v1/products/local-uuid/nextread"):
+        with patch.object(kobo.requests, "request", side_effect=RuntimeError("boom")):
+            response = kobo._proxy_mapped_kobo_product_request("local-uuid")
+
+    assert response.status_code == 200
+    assert response.get_json() == {}
 
 
 def test_handle_products_request_falls_back_without_mapping(monkeypatch, app):

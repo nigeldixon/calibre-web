@@ -2349,15 +2349,14 @@ def _proxy_mapped_kobo_product_request(product_id):
             "Failed to proxy mapped Kobo product request for {}: {}".format(product_id, ex))
         return make_response(jsonify({}))
 
-    response_headers = store_response.headers
-    for header_key in CONNECTION_SPECIFIC_HEADERS:
-        try:
-            del response_headers[header_key]
-        except KeyError:
-            pass
-    return make_response(
-        store_response.content, store_response.status_code, response_headers.items()
-    )
+    response = current_app.response_class(
+        store_response.content, status=store_response.status_code)
+    for key, value in store_response.headers.items():
+        if key.lower() not in CONNECTION_SPECIFIC_HEADERS:
+            response.headers[key] = value
+    response.headers.setdefault("Content-Type", "application/json; charset=utf-8")
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @csrf.exempt
