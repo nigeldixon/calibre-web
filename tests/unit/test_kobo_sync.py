@@ -2789,6 +2789,17 @@ def test_proxy_mapped_kobo_product_request_rewrites_trailing_segment(monkeypatch
     assert request_call.call_args.kwargs["url"].endswith("/v1/products/store-guid/related")
 
 
+def test_product_detail_routes_pass_only_the_product_id(app):
+    app.register_blueprint(kobo.kobo)
+    adapter = app.url_map.bind("localhost")
+    for endpoint in ("recommendations", "nextread", "related"):
+        for suffix in ("", "/"):
+            rule, values = adapter.match(
+                "/kobo/token/v1/products/local-uuid/{}{}".format(endpoint, suffix))
+            assert rule == "kobo.HandleProductsRequest"
+            assert values["dummy"] == "local-uuid"
+
+
 def test_proxy_mapped_kobo_product_request_guardrails(monkeypatch, app):
     monkeypatch.setattr(kobo.config, "config_kobo_proxy", False, raising=False)
     with app.test_request_context("/kobo/token/v1/products/local-uuid/nextread"):
