@@ -649,15 +649,9 @@ def _normalize_kobo_id(value):
     return value or None
 
 
-def _kobo_sync_eligible_book_ids():
-    """Local book IDs that can actually be offered to the current Kobo user.
-
-    This mirrors the format, visibility and shelf filters used for local sync
-    results. A store item must only be suppressed when the mapped local book
-    can reach the device; otherwise the user would lose access to it entirely.
-    """
-    query = (calibre_db.session.query(db.Books.id)
-             .join(db.Data)
+def _apply_kobo_sync_filters(query):
+    """Apply the format, visibility and shelf filters used for local sync."""
+    query = (query.join(db.Data)
              .filter(db.Data.format.in_(KOBO_FORMATS))
              .filter(calibre_db.common_filters(allow_show_archived=True)))
     if getattr(current_user, "kobo_only_shelves_sync", False):
@@ -665,6 +659,17 @@ def _kobo_sync_eligible_book_ids():
                       .join(ub.Shelf)
                       .filter(ub.Shelf.user_id == current_user.id)
                       .filter(ub.Shelf.kobo_sync))
+    return query
+
+
+def _kobo_sync_eligible_book_ids():
+    """Local book IDs that can actually be offered to the current Kobo user.
+
+    This mirrors the format, visibility and shelf filters used for local sync
+    results. A store item must only be suppressed when the mapped local book
+    can reach the device; otherwise the user would lose access to it entirely.
+    """
+    query = _apply_kobo_sync_filters(calibre_db.session.query(db.Books.id))
     return {row[0] for row in query.all()}
 
 
@@ -677,10 +682,10 @@ def _local_kobo_identifier_values():
     store copy is never suppressed without a local replacement.
     """
     try:
-        eligible_book_ids = _kobo_sync_eligible_book_ids()
-        rows = (calibre_db.session.query(db.Identifiers.val)
-                .filter(func.lower(db.Identifiers.type) == KOBO_IDENTIFIER_TYPE)
-                .filter(db.Identifiers.book.in_(eligible_book_ids))
+        query = (calibre_db.session.query(db.Identifiers.val)
+                 .join(db.Books, db.Identifiers.book == db.Books.id))
+        query = _apply_kobo_sync_filters(query)
+        rows = (query.filter(func.lower(db.Identifiers.type) == KOBO_IDENTIFIER_TYPE)
                 .all())
     except Exception as exc:
         log.error_or_exception("Failed to read syncable local Kobo identifiers: {}".format(exc))
@@ -2320,7 +2325,12 @@ def _proxy_mapped_kobo_product_request(product_id):
     if not path.endswith(("/recommendations", "/nextread", "/related")):
         return None
 
-    book = calibre_db.get_book_by_uuid(product_id)
+    try:
+        book = calibre_db.get_book_by_uuid(product_id)
+    except Exception as exc:
+        log.debug("Failed to find local book for mapped Kobo product request %s: %s",
+                  product_id, exc)
+        return None
     store_id = _kobo_store_identifier_for_book(book)
     if not store_id or store_id == product_id:
         return None
