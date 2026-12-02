@@ -2339,13 +2339,10 @@ def _proxy_mapped_kobo_product_request(product_id):
         return None
 
     store_url = get_store_url_for_current_request()
-    product_segment = "/" + product_id
-    if store_url.endswith(product_segment):
-        store_url = store_url[:-len(product_segment)] + "/" + store_id
-    elif product_segment + "/" in store_url:
-        store_url = store_url.replace(product_segment + "/", "/" + store_id + "/", 1)
-    else:
+    product_segment = "/{}/".format(product_id)
+    if product_segment not in store_url:
         return None
+    store_url = store_url.replace(product_segment, "/{}/".format(store_id), 1)
     outgoing_headers = Headers(request.headers)
     outgoing_headers.remove("Host")
     try:

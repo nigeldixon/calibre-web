@@ -2458,6 +2458,9 @@ def test_store_book_ids_handles_reading_state_and_malformed_items():
             },
         }
     }) == {"978-1"}
+    assert kobo._store_book_ids({
+        "NewEntitlement": {"BookMetadata": "not-a-dict"}
+    }) == set()
     assert kobo._store_item_title("not-a-dict") == "?"
 
 
