@@ -203,6 +203,17 @@ CONNECTION_SPECIFIC_HEADERS = [
 ]
 
 
+def _build_kobo_proxy_response(content, status_code, headers):
+    """Build a response for content proxied from the Kobo store."""
+    response = current_app.response_class(content, status=status_code)
+    response.headers["Content-Type"] = "application/json; charset=utf-8"
+    for key, value in headers.items():
+        if key.lower() not in CONNECTION_SPECIFIC_HEADERS:
+            response.headers[key] = value
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
 def get_kobo_activated():
     return config.config_kobo_sync
 
@@ -236,14 +247,8 @@ def redirect_or_proxy_request(auth=False):
                 # The Kobo device turns other request types into GET requests on redirects,
                 # so we instead proxy to the Kobo store ourselves.
                 store_response = make_request_to_kobo_store()
-
-                response_headers = store_response.headers
-                for header_key in CONNECTION_SPECIFIC_HEADERS:
-                    response_headers.pop(header_key, default=None)
-
-                return make_response(
-                    store_response.content, store_response.status_code, response_headers.items()
-                )
+                return _build_kobo_proxy_response(
+                    store_response.content, store_response.status_code, store_response.headers)
         except Exception as e:
             log.error("Failed to receive or parse response from Kobo's endpoint: {}".format(e))
             if auth:
@@ -815,9 +820,7 @@ def generate_sync_response(sync_token, sync_results, set_cont=False):
 
     # log.debug("Kobo Sync Content: {}".format(sync_results))
     # jsonify decodes the Unicode string different to what kobo expects
-    response = make_response(json.dumps(sync_results), extra_headers)
-    response.headers["Content-Type"] = "application/json; charset=utf-8"
-    return response
+    return _build_kobo_proxy_response(json.dumps(sync_results), 200, extra_headers)
 
 
 @kobo.route("/v1/library/<book_uuid>/metadata")
@@ -2359,14 +2362,8 @@ def _proxy_mapped_kobo_product_request(product_id):
             "Failed to proxy mapped Kobo product request for {}: {}".format(product_id, ex))
         return make_response(jsonify({}))
 
-    response = current_app.response_class(
-        store_response.content, status=store_response.status_code)
-    for key, value in store_response.headers.items():
-        if key.lower() not in CONNECTION_SPECIFIC_HEADERS:
-            response.headers[key] = value
-    response.headers.setdefault("Content-Type", "application/json; charset=utf-8")
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    return response
+    return _build_kobo_proxy_response(
+        store_response.content, store_response.status_code, store_response.headers)
 
 
 @csrf.exempt
@@ -2445,14 +2442,8 @@ def HandleInitRequest():
                 kobo_resources = store_response_json["Resources"]
             else:
                 # HACK: This should maybe only happen when we get an "expired token" response?
-                # Btw, the below code was copy-pasted from redirect_or_proxy_request()
-                response_headers = store_response.headers
-                for header_key in CONNECTION_SPECIFIC_HEADERS:
-                    response_headers.pop(header_key, default=None)
-
-                return make_response(
-                    store_response.content, store_response.status_code, response_headers.items()
-                )
+                return _build_kobo_proxy_response(
+                    store_response.content, store_response.status_code, store_response.headers)
         except Exception:
             log.error("Failed to receive or parse response from Kobo's init endpoint. Falling back to un-proxied mode.")
     if not kobo_resources:

@@ -2848,3 +2848,60 @@ def test_handle_products_request_falls_back_without_mapping(monkeypatch, app):
     ):
         assert _unwrap(kobo.HandleProductsRequest)("local-uuid") == "proxied"
     assert fallback.call_count == 1
+
+
+def test_handle_products_request_returns_mapped_response(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(
+        kobo, "_proxy_mapped_kobo_product_request",
+        lambda product_id: "mapped-response")
+
+    with app.test_request_context(
+        "/kobo/token/v1/products/local-uuid/recommendations"
+    ):
+        assert _unwrap(kobo.HandleProductsRequest)("local-uuid") == "mapped-response"
+
+
+def test_redirect_or_proxy_request_hardens_proxied_store_response(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    store_response = SimpleNamespace(
+        content=b'{"Error": "expired"}',
+        status_code=401,
+        headers={
+            "Content-Type": "text/plain",
+            "connection": "close",
+            "content-length": "18",
+        },
+    )
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda: store_response)
+
+    with app.test_request_context(
+        "/kobo/token/v1/products/local-uuid/nextread", method="POST"
+    ):
+        response = kobo.redirect_or_proxy_request()
+
+    assert response.status_code == 401
+    assert response.get_data() == b'{"Error": "expired"}'
+    assert response.headers["Content-Type"] == "text/plain"
+    assert "connection" not in {key.lower() for key, _ in response.headers}
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_handle_init_request_hardens_proxied_store_response(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    store_response = SimpleNamespace(
+        content=b"expired",
+        status_code=401,
+        headers={"Content-Type": "text/plain", "connection": "close"},
+        json=lambda: {"Error": "expired"},
+    )
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda: store_response)
+
+    with app.test_request_context("/kobo/token/v1/initialization"):
+        response = _unwrap(kobo.HandleInitRequest)()
+
+    assert response.status_code == 401
+    assert response.get_data() == b"expired"
+    assert response.headers["Content-Type"] == "text/plain"
+    assert "connection" not in {key.lower() for key, _ in response.headers}
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
