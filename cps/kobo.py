@@ -67,6 +67,15 @@ from .kobo_auth import requires_kobo_auth, get_auth_token
 
 KOBO_FORMATS = {"KEPUB": ["KEPUB"], "EPUB": ["EPUB3", "EPUB"]}
 KOBO_STOREAPI_URL = "https://storeapi.kobo.com"
+# Identifier type used to link a local Calibre book to the same book in the
+# Kobo store. The column collation is NOCASE, so "kobo" and "KOBO" are equal.
+KOBO_IDENTIFIER_TYPE = "kobo"
+_STORE_BOOK_WRAPPER_KEYS = (
+    "NewEntitlement",
+    "ChangedEntitlement",
+    "DeletedEntitlement",
+    "ChangedProductMetadata",
+)
 SYNC_TOKEN_HEADER = SyncToken.SyncToken.SYNC_TOKEN_HEADER  # nosec
 
 
@@ -194,6 +203,17 @@ CONNECTION_SPECIFIC_HEADERS = [
 ]
 
 
+def _build_kobo_proxy_response(content, status_code, headers):
+    """Build a response for content proxied from the Kobo store."""
+    response = current_app.response_class(content, status=status_code)
+    response.headers["Content-Type"] = "application/json; charset=utf-8"
+    for key, value in headers.items():
+        if key.lower() not in CONNECTION_SPECIFIC_HEADERS:
+            response.headers[key] = value
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
 def get_kobo_activated():
     return config.config_kobo_sync
 
@@ -227,14 +247,8 @@ def redirect_or_proxy_request(auth=False):
                 # The Kobo device turns other request types into GET requests on redirects,
                 # so we instead proxy to the Kobo store ourselves.
                 store_response = make_request_to_kobo_store()
-
-                response_headers = store_response.headers
-                for header_key in CONNECTION_SPECIFIC_HEADERS:
-                    response_headers.pop(header_key, default=None)
-
-                return make_response(
-                    store_response.content, store_response.status_code, response_headers.items()
-                )
+                return _build_kobo_proxy_response(
+                    store_response.content, store_response.status_code, store_response.headers)
         except Exception as e:
             log.error("Failed to receive or parse response from Kobo's endpoint: {}".format(e))
             if auth:
@@ -632,6 +646,156 @@ def HandleSyncRequest():
     return response
 
 
+def _normalize_kobo_id(value):
+    """Normalize a Kobo ID for case-insensitive comparison."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower()
+    return value or None
+
+
+def _apply_kobo_sync_filters(query):
+    """Apply the format, visibility and shelf filters used for local sync."""
+    query = (query.join(db.Data)
+             .filter(db.Data.format.in_(KOBO_FORMATS))
+             .filter(calibre_db.common_filters(allow_show_archived=True)))
+    if getattr(current_user, "kobo_only_shelves_sync", False):
+        query = (query.join(ub.BookShelf, db.Books.id == ub.BookShelf.book_id)
+                      .join(ub.Shelf)
+                      .filter(ub.Shelf.user_id == current_user.id)
+                      .filter(ub.Shelf.kobo_sync))
+    return query
+
+
+def _kobo_sync_eligible_book_ids():
+    """Local book IDs that can actually be offered to the current Kobo user.
+
+    This mirrors the format, visibility and shelf filters used for local sync
+    results. A store item must only be suppressed when the mapped local book
+    can reach the device; otherwise the user would lose access to it entirely.
+    """
+    query = _apply_kobo_sync_filters(calibre_db.session.query(db.Books.id))
+    return {row[0] for row in query.all()}
+
+
+def _local_kobo_identifier_values():
+    """Kobo IDs mapped to local books that this Kobo user can sync.
+
+    A local book is linked to its Kobo store counterpart by adding an
+    identifier of type ``kobo`` whose value is one of the IDs the store uses
+    for that book. Only identifiers on locally syncable books count, so a
+    store copy is never suppressed without a local replacement.
+    """
+    try:
+        query = (calibre_db.session.query(db.Identifiers.val)
+                 .join(db.Books, db.Identifiers.book == db.Books.id))
+        query = _apply_kobo_sync_filters(query)
+        rows = (query.filter(func.lower(db.Identifiers.type) == KOBO_IDENTIFIER_TYPE)
+                .all())
+    except Exception as exc:
+        log.error_or_exception("Failed to read syncable local Kobo identifiers: {}".format(exc))
+        return set()
+
+    values = set()
+    for row in rows:
+        value = _normalize_kobo_id(row[0])
+        if value:
+            values.add(value)
+    return values
+
+
+def _add_store_id(ids, value):
+    value = _normalize_kobo_id(value)
+    if value:
+        ids.add(value)
+
+
+def _add_store_entitlement_ids(ids, entitlement):
+    if not isinstance(entitlement, dict):
+        return
+    for key in ("Id", "RevisionId", "CrossRevisionId"):
+        _add_store_id(ids, entitlement.get(key))
+
+
+def _add_store_metadata_ids(ids, metadata):
+    if not isinstance(metadata, dict):
+        return
+    for key in ("EntitlementId", "RevisionId", "CrossRevisionId", "WorkId"):
+        _add_store_id(ids, metadata.get(key))
+
+    external_ids = metadata.get("ExternalIds")
+    if isinstance(external_ids, list):
+        for external in external_ids:
+            if isinstance(external, dict):
+                _add_store_id(ids, external.get("Value"))
+            else:
+                _add_store_id(ids, external)
+    elif isinstance(external_ids, dict):
+        for value in external_ids.values():
+            _add_store_id(ids, value)
+
+
+def _store_book_ids(item):
+    """Collect every ID a Kobo store sync item uses for its book."""
+    if not isinstance(item, dict):
+        return set()
+
+    ids = set()
+    for key in _STORE_BOOK_WRAPPER_KEYS:
+        payload = item.get(key)
+        if not isinstance(payload, dict):
+            continue
+        _add_store_entitlement_ids(ids, payload.get("BookEntitlement"))
+        _add_store_metadata_ids(ids, payload.get("BookMetadata"))
+        # A few store commands put the IDs directly on the wrapper instead of
+        # nesting them under BookEntitlement/BookMetadata.
+        _add_store_entitlement_ids(ids, payload)
+        _add_store_metadata_ids(ids, payload)
+
+    reading_state = item.get("ChangedReadingState")
+    if isinstance(reading_state, dict):
+        state = reading_state.get("ReadingState")
+        if isinstance(state, dict):
+            _add_store_id(ids, state.get("EntitlementId"))
+    return ids
+
+
+def _store_item_title(item):
+    if not isinstance(item, dict):
+        return "?"
+    for key in _STORE_BOOK_WRAPPER_KEYS:
+        payload = item.get(key)
+        if not isinstance(payload, dict):
+            continue
+        metadata = payload.get("BookMetadata")
+        if isinstance(metadata, dict):
+            title = metadata.get("Title")
+            if isinstance(title, str) and title.strip():
+                return title.strip()
+    return "?"
+
+
+def _filter_duplicate_store_results(store_results, local_ids):
+    """Drop store books that are already mapped to a local library book.
+
+    The local copy wins, so the store entitlement is not forwarded to the
+    device and the same book does not appear twice.
+    """
+    if not local_ids or not isinstance(store_results, (list, tuple)):
+        return store_results
+
+    filtered = []
+    for item in store_results:
+        duplicate_ids = _store_book_ids(item) & local_ids
+        if not duplicate_ids:
+            filtered.append(item)
+            continue
+        log.debug(
+            "Kobo: not forwarding store book '%s'; it is already in the local library",
+            _store_item_title(item))
+    return filtered
+
+
 def generate_sync_response(sync_token, sync_results, set_cont=False):
     extra_headers = {}
     if config.config_kobo_proxy and not set_cont:
@@ -640,6 +804,8 @@ def generate_sync_response(sync_token, sync_results, set_cont=False):
             store_response = make_request_to_kobo_store(sync_token)
 
             store_sync_results = store_response.json()
+            store_sync_results = _filter_duplicate_store_results(
+                store_sync_results, _local_kobo_identifier_values())
             sync_results += store_sync_results
             sync_token.merge_from_store_response(store_response)
             extra_headers["x-kobo-sync"] = store_response.headers.get("x-kobo-sync")
@@ -654,9 +820,7 @@ def generate_sync_response(sync_token, sync_results, set_cont=False):
 
     # log.debug("Kobo Sync Content: {}".format(sync_results))
     # jsonify decodes the Unicode string different to what kobo expects
-    response = make_response(json.dumps(sync_results), extra_headers)
-    response.headers["Content-Type"] = "application/json; charset=utf-8"
-    return response
+    return _build_kobo_proxy_response(json.dumps(sync_results), 200, extra_headers)
 
 
 @kobo.route("/v1/library/<book_uuid>/metadata")
@@ -2130,10 +2294,83 @@ def handle_getests():
         return make_response(jsonify({"Result": "Success", "TestKey": testkey, "Tests": {}}))
 
 
+def _kobo_store_identifier_for_book(book):
+    """Return a mapped Kobo store identifier for a local book, or None."""
+    if not book:
+        return None
+    try:
+        row = (calibre_db.session.query(db.Identifiers.val)
+               .filter(db.Identifiers.book == book.id)
+               .filter(func.lower(db.Identifiers.type) == KOBO_IDENTIFIER_TYPE)
+               .order_by(db.Identifiers.id)
+               .first())
+    except Exception as exc:
+        log.debug("Failed to read Kobo store identifier for book %s: %s", book.id, exc)
+        return None
+    if not row:
+        return None
+    value = row[0]
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _proxy_mapped_kobo_product_request(product_id):
+    """Proxy product requests to the mapped Kobo store ID when available.
+
+    When a local book is linked to a Kobo store book via a ``kobo``
+    identifier, product-related requests such as next-read and
+    recommendations should use the store ID so Kobo can return the store
+    edition's recommendations.
+    """
+    if not config.config_kobo_proxy or not product_id:
+        return None
+
+    path = request.path.rstrip("/")
+    if not path.endswith(("/recommendations", "/nextread", "/related")):
+        return None
+
+    try:
+        book = calibre_db.get_book_by_uuid(product_id)
+    except Exception as exc:
+        log.debug("Failed to find local book for mapped Kobo product request %s: %s",
+                  product_id, exc)
+        return None
+    store_id = _kobo_store_identifier_for_book(book)
+    if not store_id or store_id == product_id:
+        return None
+
+    store_url = get_store_url_for_current_request()
+    product_segment = "/{}/".format(product_id)
+    if product_segment not in store_url:
+        return None
+    store_url = store_url.replace(product_segment, "/{}/".format(store_id), 1)
+    outgoing_headers = Headers(request.headers)
+    outgoing_headers.remove("Host")
+    try:
+        store_response = requests.request(
+            method=request.method,
+            url=store_url,
+            headers=outgoing_headers,
+            data=request.get_data(),
+            allow_redirects=False,
+            timeout=(2, 10),
+        )
+    except Exception as ex:
+        log.error_or_exception(
+            "Failed to proxy mapped Kobo product request for {}: {}".format(product_id, ex))
+        return make_response(jsonify({}))
+
+    return _build_kobo_proxy_response(
+        store_response.content, store_response.status_code, store_response.headers)
+
+
 @csrf.exempt
 @kobo.route("/v1/products/<dummy>/prices", methods=["GET", "POST"])
 @kobo.route("/v1/products/<dummy>/recommendations", methods=["GET", "POST"])
+@kobo.route("/v1/products/<dummy>/recommendations/", methods=["GET", "POST"])
 @kobo.route("/v1/products/<dummy>/nextread", methods=["GET", "POST"])
+@kobo.route("/v1/products/<dummy>/nextread/", methods=["GET", "POST"])
+@kobo.route("/v1/products/<dummy>/related", methods=["GET", "POST"])
+@kobo.route("/v1/products/<dummy>/related/", methods=["GET", "POST"])
 @kobo.route("/v1/products/<dummy>/reviews", methods=["GET", "POST"])
 @kobo.route("/v1/products/featured/<dummy>", methods=["GET", "POST"])
 @kobo.route("/v1/products/featured/", methods=["GET", "POST"])
@@ -2152,6 +2389,10 @@ def HandleProductsRequest(dummy=None):
     [limiter.limiter.clear(limit.limit, *limit.request_args) for limit in limiter.current_limits]
     log.debug("Unimplemented Products Request received: %s (request is forwarded to kobo if configured)",
               request.base_url)
+    if dummy:
+        mapped_response = _proxy_mapped_kobo_product_request(dummy)
+        if mapped_response is not None:
+            return mapped_response
     return redirect_or_proxy_request()
 
 
@@ -2202,14 +2443,8 @@ def HandleInitRequest():
                 kobo_resources = store_response_json["Resources"]
             else:
                 # HACK: This should maybe only happen when we get an "expired token" response?
-                # Btw, the below code was copy-pasted from redirect_or_proxy_request()
-                response_headers = store_response.headers
-                for header_key in CONNECTION_SPECIFIC_HEADERS:
-                    response_headers.pop(header_key, default=None)
-
-                return make_response(
-                    store_response.content, store_response.status_code, response_headers.items()
-                )
+                return _build_kobo_proxy_response(
+                    store_response.content, store_response.status_code, store_response.headers)
         except Exception:
             log.error("Failed to receive or parse response from Kobo's init endpoint. Falling back to un-proxied mode.")
     if not kobo_resources:

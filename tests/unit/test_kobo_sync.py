@@ -1,14 +1,16 @@
 """Regression tests for the Kobo sync changes."""
+import json
 import os
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import scoped_session, sessionmaker
 from sqlalchemy.sql.expression import column
 
-from cps import admin, kobo, kobo_auth, kobo_sync_status, ub
+from cps import admin, db, kobo, kobo_auth, kobo_sync_status, ub
 from cps.services import SyncToken as SyncTokenService
 
 
@@ -2406,3 +2408,514 @@ def test_sync_batches_new_entitlements_and_skips_duplicate_formats(monkeypatch, 
     assert token.books_last_modified == datetime(2024, 1, 8)
     assert token.books_last_created == datetime(2024, 1, 8)
     assert token.reading_state_last_modified == datetime(2024, 1, 8)
+
+
+def test_store_book_ids_collects_ids_from_every_supported_field():
+    item = {
+        "NewEntitlement": {
+            "BookEntitlement": {
+                "Id": "Entitlement-GUID",
+                "RevisionId": "Revision-1",
+                "CrossRevisionId": "Cross-1",
+            },
+            "BookMetadata": {
+                "EntitlementId": "Metadata-Entitlement",
+                "RevisionId": "Metadata-Revision",
+                "CrossRevisionId": "Metadata-Cross",
+                "WorkId": "Work-1",
+                "ExternalIds": [
+                    {"Name": "ISBN", "Value": "978-1"},
+                    "bare-id",
+                ],
+            },
+        }
+    }
+
+    assert kobo._store_book_ids(item) == {
+        "entitlement-guid",
+        "revision-1",
+        "cross-1",
+        "metadata-entitlement",
+        "metadata-revision",
+        "metadata-cross",
+        "work-1",
+        "978-1",
+        "bare-id",
+    }
+
+
+def test_store_book_ids_handles_reading_state_and_malformed_items():
+    assert kobo._store_book_ids(
+        {"ChangedReadingState": {"ReadingState": {"EntitlementId": "Store-GUID"}}}
+    ) == {"store-guid"}
+    assert kobo._store_book_ids("not-a-dict") == set()
+    assert kobo._store_book_ids({"NewEntitlement": "not-a-dict"}) == set()
+    assert kobo._store_book_ids({
+        "NewEntitlement": {
+            "BookEntitlement": "not-a-dict",
+            "BookMetadata": {
+                "ExternalIds": {"ISBN": "978-1"},
+            },
+        }
+    }) == {"978-1"}
+    assert kobo._store_book_ids({
+        "NewEntitlement": {"BookMetadata": "not-a-dict"}
+    }) == set()
+    assert kobo._store_item_title("not-a-dict") == "?"
+
+
+def test_filter_duplicate_store_results_keeps_unmapped_books():
+    store_results = [
+        {
+            "NewEntitlement": {
+                "BookEntitlement": {"Id": "Store-GUID"},
+                "BookMetadata": {"Title": "Already in the library"},
+            }
+        },
+        {
+            "ChangedProductMetadata": {
+                "BookMetadata": {"Title": "Only in the store", "WorkId": "other-work"}
+            }
+        },
+        {"ChangedReadingState": {"ReadingState": {"EntitlementId": "store-guid"}}},
+        "not-an-entitlement",
+    ]
+
+    assert kobo._filter_duplicate_store_results(store_results, set()) is store_results
+
+    filtered = kobo._filter_duplicate_store_results(store_results, {"store-guid"})
+    assert filtered == [store_results[1], "not-an-entitlement"]
+
+
+def test_filter_duplicate_store_results_matches_external_ids():
+    store_results = [
+        {
+            "NewEntitlement": {
+                "BookEntitlement": {"Id": "some-store-id"},
+                "BookMetadata": {
+                    "Title": "Mapped by ISBN",
+                    "ExternalIds": [{"Name": "ISBN", "Value": "978-1"}],
+                },
+            }
+        }
+    ]
+
+    assert kobo._filter_duplicate_store_results(store_results, {"978-1"}) == []
+
+
+def test_local_kobo_identifier_values_reads_kobo_type_case_insensitively(monkeypatch):
+    class KoboIdentifierQuery(RecordingQuery):
+        def filter(self, *args):
+            super().filter(*args)
+            if any("identifiers.type" in str(arg).lower() for arg in args):
+                self.rows = [row for row in self.rows
+                             if row[1].lower() == kobo.KOBO_IDENTIFIER_TYPE]
+            return self
+
+    query = KoboIdentifierQuery(rows=[("Store-GUID", "KOBO"), ("Some-ISBN", "isbn")])
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: query)))
+    monkeypatch.setattr(kobo, "_apply_kobo_sync_filters", lambda query: query)
+
+    assert kobo._local_kobo_identifier_values() == {"store-guid"}
+    assert any("identifiers.type" in str(item).lower() for item in query.filters)
+
+
+def test_local_kobo_identifier_values_returns_empty_set_on_database_error(monkeypatch):
+    class BrokenSession:
+        def query(self, *args):
+            raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=BrokenSession()))
+
+    assert kobo._local_kobo_identifier_values() == set()
+
+
+def test_local_kobo_identifier_values_ignores_ineligible_books(monkeypatch):
+    query = RecordingQuery(rows=[("syncable-guid",), ("hidden-guid",)])
+    query.rows = [("syncable-guid",)]
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: query)))
+    monkeypatch.setattr(kobo, "_apply_kobo_sync_filters", lambda query: query)
+
+    assert kobo._local_kobo_identifier_values() == {"syncable-guid"}
+
+
+def test_local_kobo_identifier_values_does_not_bind_all_eligible_book_ids(monkeypatch):
+    query = RecordingQuery(rows=[("store-guid",)])
+
+    def fail_if_called():
+        raise AssertionError("eligible book IDs should not be loaded into memory")
+
+    monkeypatch.setattr(kobo, "_kobo_sync_eligible_book_ids", fail_if_called)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: query)))
+    monkeypatch.setattr(kobo, "_apply_kobo_sync_filters", lambda query: query)
+
+    assert kobo._local_kobo_identifier_values() == {"store-guid"}
+
+
+def test_kobo_sync_eligible_book_ids_applies_user_filters(monkeypatch):
+    books_model = SimpleNamespace(id=column("books.id"))
+    data_model = SimpleNamespace(format=column("data.format"))
+    shelf_link = SimpleNamespace(book_id=column("shelf_link.book_id"))
+    shelf_model = SimpleNamespace(
+        user_id=column("shelf.user_id"),
+        kobo_sync=column("shelf.kobo_sync"),
+    )
+    common_filters_calls = []
+    query = RecordingQuery(rows=[(11,), (12,)])
+    monkeypatch.setattr(
+        kobo, "current_user", SimpleNamespace(id=7, kobo_only_shelves_sync=1))
+    monkeypatch.setattr(kobo, "db", SimpleNamespace(
+        Books=books_model, Data=data_model))
+    monkeypatch.setattr(kobo, "ub", SimpleNamespace(
+        BookShelf=shelf_link, Shelf=shelf_model))
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: query),
+        common_filters=lambda **kwargs: (
+            common_filters_calls.append(kwargs) or column("common_filter")),
+    ))
+
+    assert kobo._kobo_sync_eligible_book_ids() == {11, 12}
+    assert common_filters_calls == [{"allow_show_archived": True}]
+    assert data_model in query.joins
+    assert shelf_link in query.joins
+    assert shelf_model in query.joins
+    assert any("shelf.user_id" in str(f) for f in query.filters)
+    assert any("shelf.kobo_sync" in str(f) for f in query.filters)
+
+
+def test_kobo_sync_eligible_book_ids_without_shelf_filter(monkeypatch):
+    books_model = SimpleNamespace(id=column("books.id"))
+    data_model = SimpleNamespace(format=column("data.format"))
+    shelf_link = SimpleNamespace(book_id=column("shelf_link.book_id"))
+    shelf_model = SimpleNamespace(
+        user_id=column("shelf.user_id"),
+        kobo_sync=column("shelf.kobo_sync"),
+    )
+    query = RecordingQuery(rows=[(21,)])
+    monkeypatch.setattr(
+        kobo, "current_user", SimpleNamespace(id=7, kobo_only_shelves_sync=0))
+    monkeypatch.setattr(kobo, "db", SimpleNamespace(
+        Books=books_model, Data=data_model))
+    monkeypatch.setattr(kobo, "ub", SimpleNamespace(
+        BookShelf=shelf_link, Shelf=shelf_model))
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: query),
+        common_filters=lambda **kwargs: column("common_filter"),
+    ))
+
+    assert kobo._kobo_sync_eligible_book_ids() == {21}
+    assert data_model in query.joins
+    assert shelf_link not in query.joins
+    assert shelf_model not in query.joins
+
+
+def test_generate_sync_response_suppresses_store_books_mapped_to_the_library(monkeypatch, app):
+    store_results = [
+        {
+            "NewEntitlement": {
+                "BookEntitlement": {"Id": "Store-GUID"},
+                "BookMetadata": {"Title": "Duplicate"},
+            }
+        },
+        {
+            "NewEntitlement": {
+                "BookEntitlement": {"Id": "store-only-guid"},
+                "BookMetadata": {"Title": "Store only"},
+            }
+        },
+    ]
+    store_response = SimpleNamespace(
+        headers={
+            "x-kobo-synctoken": "store-token",
+            "x-kobo-sync": "continue",
+            "x-kobo-sync-mode": "incremental",
+            "x-kobo-recent-reads": "recent",
+        },
+        json=lambda: store_results,
+    )
+    engine = create_engine("sqlite://")
+    db.Base.metadata.create_all(engine, tables=[db.Identifiers.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    session.add(db.Identifiers("Store-GUID", "kobo", 1))
+    session.commit()
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda token: store_response)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=session))
+    monkeypatch.setattr(kobo, "_local_kobo_identifier_values", lambda: {"store-guid"})
+
+    token = SyncTokenService.SyncToken()
+    with app.app_context():
+        response = kobo.generate_sync_response(token, [{"Local": True}])
+
+    payload = json.loads(response.get_data(as_text=True))
+    assert payload == [{"Local": True}, store_results[1]]
+    # The store cursor must still advance even though its duplicate was dropped.
+    assert token.raw_kobo_store_token == "store-token"
+    assert response.headers["x-kobo-sync"] == "continue"
+    assert response.headers["x-kobo-sync-mode"] == "incremental"
+    assert response.headers["x-kobo-recent-reads"] == "recent"
+    session.remove()
+
+
+def test_generate_sync_response_keeps_store_book_when_local_copy_is_not_syncable(monkeypatch, app):
+    store_results = [
+        {
+            "NewEntitlement": {
+                "BookEntitlement": {"Id": "eligible-guid"},
+                "BookMetadata": {"Title": "Mapped to syncable local book"},
+            }
+        },
+        {
+            "NewEntitlement": {
+                "BookEntitlement": {"Id": "hidden-guid"},
+                "BookMetadata": {"Title": "Mapped to hidden local book"},
+            }
+        },
+    ]
+    store_response = SimpleNamespace(
+        headers={
+            "x-kobo-synctoken": "store-token",
+            "x-kobo-sync": "continue",
+            "x-kobo-sync-mode": "incremental",
+            "x-kobo-recent-reads": "recent",
+        },
+        json=lambda: store_results,
+    )
+    engine = create_engine("sqlite://")
+    db.Base.metadata.create_all(engine, tables=[db.Identifiers.__table__])
+    session = scoped_session(sessionmaker(bind=engine))
+    session.add_all([
+        db.Identifiers("eligible-guid", "kobo", 1),
+        db.Identifiers("hidden-guid", "kobo", 2),
+    ])
+    session.commit()
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda token: store_response)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=session))
+    monkeypatch.setattr(kobo, "_local_kobo_identifier_values", lambda: {"eligible-guid"})
+
+    token = SyncTokenService.SyncToken()
+    with app.app_context():
+        response = kobo.generate_sync_response(token, [{"Local": True}])
+
+    payload = json.loads(response.get_data(as_text=True))
+    # Only the mapped book that can actually reach the device is suppressed.
+    assert payload == [{"Local": True}, store_results[1]]
+    session.remove()
+
+
+def test_kobo_store_identifier_for_book_reads_mapped_identifier(monkeypatch):
+    class IdentifierQuery(RecordingQuery):
+        def first(self):
+            return self.rows[0] if self.rows else None
+
+    query = IdentifierQuery(rows=[("store-guid",)])
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: query)))
+
+    assert kobo._kobo_store_identifier_for_book(SimpleNamespace(id=12)) == "store-guid"
+    assert kobo._kobo_store_identifier_for_book(None) is None
+
+
+def test_kobo_store_identifier_for_book_handles_missing_and_errors(monkeypatch):
+    class EmptyQuery(RecordingQuery):
+        def first(self):
+            return None
+
+    class BrokenQuery(RecordingQuery):
+        def first(self):
+            raise RuntimeError("db broken")
+
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: EmptyQuery())))
+    assert kobo._kobo_store_identifier_for_book(SimpleNamespace(id=12)) is None
+
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: BrokenQuery())))
+    assert kobo._kobo_store_identifier_for_book(SimpleNamespace(id=12)) is None
+
+
+def test_proxy_mapped_kobo_product_request_rewrites_nextread_store_id(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    book = SimpleNamespace(id=12)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        get_book_by_uuid=lambda uuid: book if uuid == "local-uuid" else None))
+    monkeypatch.setattr(kobo, "_kobo_store_identifier_for_book", lambda book: "store-guid")
+
+    store_response = SimpleNamespace(
+        content=b'{"Product": "recommendations"}',
+        status_code=201,
+        headers={"Content-Type": "application/json", "connection": "keep-alive"},
+    )
+    request_call = Mock(return_value=store_response)
+
+    with app.test_request_context(
+        "/kobo/token/v1/products/local-uuid/nextread?token=abc",
+        method="POST",
+        data=b'{"Count": 5}',
+        headers={"X-Kobo-DeviceId": "device-1"},
+    ):
+        with patch.object(kobo.requests, "request", request_call):
+            response = kobo._proxy_mapped_kobo_product_request("local-uuid")
+
+    assert response.status_code == 201
+    assert response.get_data() == b'{"Product": "recommendations"}'
+    assert "connection" not in {key.lower() for key, _ in response.headers}
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert request_call.call_count == 1
+    args, kwargs = request_call.call_args
+    assert kwargs["method"] == "POST"
+    assert kwargs["url"] == "https://storeapi.kobo.com/v1/products/store-guid/nextread?token=abc"
+    assert kwargs["data"] == b'{"Count": 5}'
+    assert kwargs["headers"]["X-Kobo-DeviceId"] == "device-1"
+
+
+def test_proxy_mapped_kobo_product_request_rewrites_trailing_segment(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        get_book_by_uuid=lambda uuid: SimpleNamespace(id=12)))
+    monkeypatch.setattr(kobo, "_kobo_store_identifier_for_book", lambda book: "store-guid")
+    request_call = Mock(return_value=SimpleNamespace(
+        content=b"{}", status_code=200, headers={}))
+
+    with app.test_request_context("/kobo/token/v1/products/local-uuid/related"):
+        with patch.object(kobo.requests, "request", request_call):
+            response = kobo._proxy_mapped_kobo_product_request("local-uuid")
+
+    assert response.status_code == 200
+    assert request_call.call_args.kwargs["url"].endswith("/v1/products/store-guid/related")
+
+
+def test_product_detail_routes_pass_only_the_product_id(app):
+    app.register_blueprint(kobo.kobo)
+    adapter = app.url_map.bind("localhost")
+    for endpoint in ("recommendations", "nextread", "related"):
+        for suffix in ("", "/"):
+            rule, values = adapter.match(
+                "/kobo/token/v1/products/local-uuid/{}{}".format(endpoint, suffix))
+            assert rule == "kobo.HandleProductsRequest"
+            assert values["dummy"] == "local-uuid"
+
+
+def test_proxy_mapped_kobo_product_request_guardrails(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", False, raising=False)
+    with app.test_request_context("/kobo/token/v1/products/local-uuid/nextread"):
+        assert kobo._proxy_mapped_kobo_product_request("local-uuid") is None
+
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        get_book_by_uuid=lambda uuid: SimpleNamespace(id=12)))
+    monkeypatch.setattr(kobo, "_kobo_store_identifier_for_book", lambda book: "store-guid")
+
+    with app.test_request_context("/kobo/token/v1/products/local-uuid/prices"):
+        assert kobo._proxy_mapped_kobo_product_request("local-uuid") is None
+
+    monkeypatch.setattr(kobo, "get_store_url_for_current_request", lambda: "https://storeapi.kobo.com/v1/products/other/nextread")
+    with app.test_request_context("/kobo/token/v1/products/local-uuid/nextread"):
+        assert kobo._proxy_mapped_kobo_product_request("local-uuid") is None
+
+
+def test_proxy_mapped_kobo_product_request_falls_back_on_book_lookup_error(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+
+    def broken_get_book_by_uuid(uuid):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        get_book_by_uuid=broken_get_book_by_uuid))
+    fallback = Mock(return_value="proxied")
+    monkeypatch.setattr(kobo, "redirect_or_proxy_request", fallback)
+
+    with app.test_request_context(
+        "/kobo/token/v1/products/local-uuid/recommendations"
+    ):
+        assert _unwrap(kobo.HandleProductsRequest)("local-uuid") == "proxied"
+    assert fallback.call_count == 1
+
+
+def test_proxy_mapped_kobo_product_request_returns_empty_on_store_error(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        get_book_by_uuid=lambda uuid: SimpleNamespace(id=12)))
+    monkeypatch.setattr(kobo, "_kobo_store_identifier_for_book", lambda book: "store-guid")
+
+    with app.test_request_context("/kobo/token/v1/products/local-uuid/nextread"):
+        with patch.object(kobo.requests, "request", side_effect=RuntimeError("boom")):
+            response = kobo._proxy_mapped_kobo_product_request("local-uuid")
+
+    assert response.status_code == 200
+    assert response.get_json() == {}
+
+
+def test_handle_products_request_falls_back_without_mapping(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        get_book_by_uuid=lambda uuid: None))
+    fallback = Mock(return_value="proxied")
+    monkeypatch.setattr(kobo, "redirect_or_proxy_request", fallback)
+
+    with app.test_request_context(
+        "/kobo/token/v1/products/local-uuid/recommendations", method="POST"
+    ):
+        assert _unwrap(kobo.HandleProductsRequest)("local-uuid") == "proxied"
+    assert fallback.call_count == 1
+
+
+def test_handle_products_request_returns_mapped_response(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(
+        kobo, "_proxy_mapped_kobo_product_request",
+        lambda product_id: "mapped-response")
+
+    with app.test_request_context(
+        "/kobo/token/v1/products/local-uuid/recommendations"
+    ):
+        assert _unwrap(kobo.HandleProductsRequest)("local-uuid") == "mapped-response"
+
+
+def test_redirect_or_proxy_request_hardens_proxied_store_response(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    store_response = SimpleNamespace(
+        content=b'{"Error": "expired"}',
+        status_code=401,
+        headers={
+            "Content-Type": "text/plain",
+            "connection": "close",
+            "content-length": "18",
+        },
+    )
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda: store_response)
+
+    with app.test_request_context(
+        "/kobo/token/v1/products/local-uuid/nextread", method="POST"
+    ):
+        response = kobo.redirect_or_proxy_request()
+
+    assert response.status_code == 401
+    assert response.get_data() == b'{"Error": "expired"}'
+    assert response.headers["Content-Type"] == "text/plain"
+    assert "connection" not in {key.lower() for key, _ in response.headers}
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_handle_init_request_hardens_proxied_store_response(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    store_response = SimpleNamespace(
+        content=b"expired",
+        status_code=401,
+        headers={"Content-Type": "text/plain", "connection": "close"},
+        json=lambda: {"Error": "expired"},
+    )
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda: store_response)
+
+    with app.test_request_context("/kobo/token/v1/initialization"):
+        response = _unwrap(kobo.HandleInitRequest)()
+
+    assert response.status_code == 401
+    assert response.get_data() == b"expired"
+    assert response.headers["Content-Type"] == "text/plain"
+    assert "connection" not in {key.lower() for key, _ in response.headers}
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
