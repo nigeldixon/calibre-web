@@ -70,17 +70,25 @@ def test_merge_list_book_marks_target_changed_for_sync(monkeypatch, app, tmp_pat
         def __init__(self, *args):
             created.append(args)
 
+    monkeypatch.setattr(editbooks, "current_user", SimpleNamespace(
+        id=1,
+        role_delete_books=lambda: True,
+    ))
     monkeypatch.setattr(editbooks, "db", SimpleNamespace(Data=FakeData))
     monkeypatch.setattr(editbooks, "calibre_db", SimpleNamespace(
         get_book=lambda book_id: {1: to_book, 2: from_book}.get(book_id),
+        create_functions=lambda config: None,
         set_metadata_dirty=lambda book_id: calls.append(("dirty", book_id)),
         session=SimpleNamespace(commit=lambda: calls.append("commit")),
     ))
     monkeypatch.setattr(editbooks, "helper", SimpleNamespace(
         get_valid_filename=lambda value, chars: value,
     ))
+    monkeypatch.setattr(editbooks.config, "config_use_google_drive", False, raising=False)
     monkeypatch.setattr(editbooks.config, "get_book_path", lambda: str(library))
-    monkeypatch.setattr(editbooks, "check_delete_book", lambda ids, message, flag: calls.append(("delete", ids)))
+    monkeypatch.setattr(editbooks, "delete_book_from_table", lambda book_id: (
+        calls.append(("delete", book_id)) or None
+    ))
     monkeypatch.setattr(editbooks, "kobo_sync_status", SimpleNamespace(
         remove_synced_book=lambda *args, **kwargs: calls.append(("remove", args, kwargs))
     ))
@@ -92,8 +100,8 @@ def test_merge_list_book_marks_target_changed_for_sync(monkeypatch, app, tmp_pat
     assert created == [(1, "PDF", 3, "Target - Author")]
     assert ("dirty", 1) in calls
     assert "commit" in calls
-    assert ("delete", [2]) in calls
-    _assert_no_sync_invalidation(calls)
+    assert ("delete", 2) in calls
+    assert ("remove", (2,), {}) in calls
     assert to_book.last_modified.tzinfo is not None
 
 

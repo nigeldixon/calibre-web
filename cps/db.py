@@ -20,6 +20,7 @@
 import os
 import re
 import json
+import unicodedata
 from datetime import datetime, timezone
 from urllib.parse import quote
 import unidecode
@@ -546,6 +547,47 @@ class AlchemyEncoder(json.JSONEncoder):
         return json.JSONEncoder.default(self, o)
 
 
+def normalize_duplicate_title(title):
+    """Normalize a book title for duplicate detection.
+
+    Titles are compared without regard to case, accents, punctuation, or
+    whitespace. This deliberately errs on the side of matching too much; the
+    duplicate review page lets an admin reject false positives.
+    """
+    if not title:
+        return ""
+    value = unicodedata.normalize("NFKD", str(title))
+    value = "".join(char for char in value if not unicodedata.combining(char))
+    value = value.casefold().replace("&", " and ")
+    value = re.sub(r"[^\w]+", " ", value, flags=re.UNICODE).replace("_", " ")
+    return " ".join(value.split())
+
+
+def group_duplicate_title_rows(rows, limit=None):
+    """Group ``(book_id, title)`` rows by normalized title.
+
+    Returns ``(group_ids, total_groups, total_books)`` where ``group_ids`` is a
+    list of book-id lists ordered by group size and title. Empty titles are
+    ignored. ``limit`` caps the number of returned groups.
+    """
+    buckets = {}
+    for book_id, title in rows:
+        key = normalize_duplicate_title(title)
+        if not key:
+            continue
+        buckets.setdefault(key, []).append(book_id)
+
+    duplicate_keys = [key for key, book_ids in buckets.items() if len(book_ids) > 1]
+    total_groups = len(duplicate_keys)
+    total_books = sum(len(buckets[key]) for key in duplicate_keys)
+    for book_ids in buckets.values():
+        book_ids.sort()
+    duplicate_keys.sort(key=lambda key: (-len(buckets[key]), key))
+    if limit is not None:
+        duplicate_keys = duplicate_keys[:limit]
+    return [buckets[key] for key in duplicate_keys], total_groups, total_books
+
+
 class CalibreDB:
     config = None
     config_calibre_dir = None
@@ -727,6 +769,33 @@ class CalibreDB:
 
     def get_book(self, book_id):
         return self.session.query(Books).filter(Books.id == book_id).first()
+
+    def find_duplicate_title_groups(self, limit=200, allow_show_archived=True):
+        """Return books grouped by normalized title.
+
+        Only groups with at least two books are returned. The result includes
+        the total number of groups and books so the caller can show when the
+        display was truncated by ``limit``.
+        """
+        rows = (self.session.query(Books.id, Books.title)
+                .filter(self.common_filters(allow_show_archived=allow_show_archived))
+                .all())
+        group_ids, total_groups, total_books = group_duplicate_title_rows(rows, limit=limit)
+        all_ids = [book_id for ids in group_ids for book_id in ids]
+        if not all_ids:
+            return [], total_groups, total_books
+
+        books = (self.session.query(Books)
+                 .filter(Books.id.in_(all_ids))
+                 .options(selectinload(Books.authors), selectinload(Books.data))
+                 .all())
+        books_by_id = {book.id: book for book in books}
+        groups = []
+        for ids in group_ids:
+            group_books = [books_by_id[book_id] for book_id in ids if book_id in books_by_id]
+            if len(group_books) > 1:
+                groups.append(group_books)
+        return groups, total_groups, total_books
 
     def get_filtered_book(self, book_id, allow_show_archived=False):
         return self.session.query(Books).filter(Books.id == book_id). \

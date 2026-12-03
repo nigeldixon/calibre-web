@@ -834,6 +834,23 @@ def books_table():
                                  visiblility=visibility)
 
 
+@web.route("/duplicates")
+@user_login_required
+def duplicate_books():
+    if not (current_user.role_edit() or current_user.role_admin()):
+        abort(403)
+    groups, total_groups, total_books = calibre_db.find_duplicate_title_groups()
+    duplicate_groups = []
+    for books in groups:
+        # Formats are merged into the target, so default to the most complete
+        # book (tie-break on the oldest id) and let the user change it.
+        target = max(books, key=lambda book: (len(book.data), -book.id))
+        duplicate_groups.append({'target': target, 'books': books})
+    return render_title_template('book_duplicates.html', title=_("Duplicate Books"), page="duplicates",
+                                 groups=duplicate_groups, total_groups=total_groups, total_books=total_books,
+                                 can_delete=current_user.role_delete_books())
+
+
 @web.route("/ajax/listbooks")
 @user_login_required
 def list_books():
