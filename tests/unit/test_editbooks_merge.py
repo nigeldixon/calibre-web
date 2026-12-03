@@ -132,3 +132,163 @@ def test_merge_books_rolls_back_and_cleans_up_when_a_copy_fails(monkeypatch, app
     assert "commit" not in calls
     assert not any(isinstance(call, tuple) and call[0] == "delete" for call in calls)
     assert not (library / "Target" / "Book.pdf").exists()
+
+
+def _install_target_and_source(monkeypatch, library, calls, target_data=None, source_data=None):
+    (library / "Target").mkdir(parents=True, exist_ok=True)
+    (library / "Source").mkdir(parents=True, exist_ok=True)
+    target = _book(1, "Target", target_data or [_data("EPUB", "target")])
+    source = _book(2, "Source", source_data or [_data("PDF", "source")])
+    _install_common_monkeypatches(monkeypatch, library, {1: target, 2: source}, calls)
+    return target, source
+
+
+def test_merge_books_rejects_payload_with_fewer_than_two_books(monkeypatch, app, tmp_path):
+    calls = []
+    _install_target_and_source(monkeypatch, tmp_path / "library", calls)
+
+    with app.test_request_context("/", json={"Merge_books": [1]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 400
+    assert response.get_json()["success"] is False
+    assert calls == []
+
+
+def test_merge_books_rejects_payload_that_is_not_a_list(monkeypatch, app, tmp_path):
+    calls = []
+    _install_target_and_source(monkeypatch, tmp_path / "library", calls)
+
+    with app.test_request_context("/", json={"Merge_books": "1,2"}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 400
+    assert response.get_json()["success"] is False
+
+    with app.test_request_context("/", json=[1, 2]):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 400
+    assert response.get_json()["success"] is False
+
+
+def test_merge_books_returns_404_when_target_is_missing(monkeypatch, app, tmp_path):
+    calls = []
+    library = tmp_path / "library"
+    library.mkdir()
+    source = _book(2, "Source", [_data("PDF", "source")])
+    _install_common_monkeypatches(monkeypatch, library, {2: source}, calls)
+
+    with app.test_request_context("/", json={"Merge_books": [999, 2]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 404
+    assert response.get_json()["success"] is False
+    assert "commit" not in calls
+
+
+def test_merge_books_returns_404_when_no_source_exists(monkeypatch, app, tmp_path):
+    calls = []
+    library = tmp_path / "library"
+    library.mkdir()
+    target = _book(1, "Target", [_data("EPUB", "target")])
+    _install_common_monkeypatches(monkeypatch, library, {1: target}, calls)
+
+    with app.test_request_context("/", json={"Merge_books": [1, 1, 999]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 404
+    assert response.get_json()["success"] is False
+    assert "commit" not in calls
+
+
+def test_merge_books_skips_formats_the_target_already_has(monkeypatch, app, tmp_path):
+    calls = []
+    target, source = _install_target_and_source(
+        monkeypatch,
+        tmp_path / "library",
+        calls,
+        source_data=[_data("EPUB", "duplicate"), _data("PDF", "source")],
+    )
+    (tmp_path / "library" / "Source" / "source.pdf").write_bytes(b"pdf")
+
+    with app.test_request_context("/", json={"Merge_books": [1, 2]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 200
+    assert [data.format for data in target.data] == ["EPUB", "PDF"]
+    assert ("delete", 2) in calls
+
+
+def test_merge_books_ignores_cleanup_errors_after_a_failed_copy(monkeypatch, app, tmp_path):
+    calls = []
+    removed = []
+    library = tmp_path / "library"
+    (library / "Target").mkdir(parents=True)
+    (library / "Source1").mkdir(parents=True)
+    (library / "Source2").mkdir(parents=True)
+    (library / "Source1" / "one.pdf").write_bytes(b"pdf")
+
+    target = _book(1, "Target", [_data("EPUB", "target")])
+    source1 = _book(2, "Source1", [_data("PDF", "one")])
+    source2 = _book(3, "Source2", [_data("MOBI", "missing")])
+    _install_common_monkeypatches(monkeypatch, library, {1: target, 2: source1, 3: source2},
+                                  calls)
+
+    def failing_remove(path):
+        removed.append(path)
+        raise OSError("cleanup failed")
+
+    monkeypatch.setattr(editbooks.os, "remove", failing_remove)
+
+    with app.test_request_context("/", json={"Merge_books": [1, 2, 3]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 500
+    assert response.get_json()["error"] == "Merge failed. Check the server log for details."
+    assert removed
+    assert "rollback" in calls
+
+
+def test_merge_books_reports_delete_failures_without_exposing_messages(monkeypatch, app, tmp_path):
+    calls = []
+    target, source = _install_target_and_source(
+        monkeypatch,
+        tmp_path / "library",
+        calls,
+    )
+    (tmp_path / "library" / "Source" / "source.pdf").write_bytes(b"pdf")
+    monkeypatch.setattr(editbooks, "delete_book_from_table", lambda book_id: (
+        {"type": "danger", "message": "internal detail"}
+    ))
+
+    with app.test_request_context("/", json={"Merge_books": [1, 2]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 500
+    payload = response.get_json()
+    assert payload["success"] is False
+    assert payload["failed"] == [2]
+    assert payload["merged"] == []
+    assert "internal detail" not in payload["error"]
+    assert ("remove", (2,), {}) not in calls
+
+
+def test_merge_books_updates_google_drive_when_enabled(monkeypatch, app, tmp_path):
+    calls = []
+    target, source = _install_target_and_source(
+        monkeypatch,
+        tmp_path / "library",
+        calls,
+    )
+    (tmp_path / "library" / "Source" / "source.pdf").write_bytes(b"pdf")
+    monkeypatch.setattr(editbooks.config, "config_use_google_drive", True, raising=False)
+    monkeypatch.setattr(editbooks, "gdriveutils", SimpleNamespace(
+        updateGdriveCalibreFromLocal=lambda: calls.append("gdrive")
+    ))
+
+    with app.test_request_context("/", json={"Merge_books": [1, 2]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 200
+    assert "gdrive" in calls

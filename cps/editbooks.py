@@ -553,8 +553,8 @@ def read_selected_books():
 @user_login_required
 @edit_required
 def merge_list_book():
-    payload = request.get_json(silent=True) or {}
-    vals = payload.get('Merge_books')
+    payload = request.get_json(silent=True)
+    vals = payload.get('Merge_books') if isinstance(payload, dict) else None
     if not isinstance(vals, list) or len(vals) < 2:
         return make_response(jsonify(success=False, error=_("Select at least two books to merge")), 400)
     if not current_user.role_delete_books():
@@ -613,14 +613,15 @@ def merge_list_book():
             except OSError:
                 pass
         log.error_or_exception(ex)
-        return make_response(jsonify(success=False, error=_("Merge failed: %(error)s", error=ex)), 500)
+        return make_response(jsonify(success=False,
+                                     error=_("Merge failed. Check the server log for details.")), 500)
 
     merged_ids = []
-    errors = []
+    delete_failed = False
     for book_id in source_ids:
         result = delete_book_from_table(book_id)
         if result and result.get("type") == "danger":
-            errors.append(result.get("message", _("Could not delete book %(id)s", id=book_id)))
+            delete_failed = True
         else:
             kobo_sync_status.remove_synced_book(book_id)
             merged_ids.append(book_id)
@@ -628,9 +629,10 @@ def merge_list_book():
     if config.config_use_google_drive:
         gdriveutils.updateGdriveCalibreFromLocal()
 
-    if errors:
+    if delete_failed:
         return make_response(jsonify(success=False,
-                                     error=" ".join(str(error) for error in errors),
+                                     error=_("Some books could not be removed after merging."),
+                                     failed=[book_id for book_id in source_ids if book_id not in merged_ids],
                                      merged=merged_ids), 500)
     return make_response(jsonify(success=True, merged=merged_ids))
 

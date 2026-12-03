@@ -68,6 +68,27 @@ class _Session:
         return _Query(self.books)
 
 
+def test_find_duplicate_title_groups_returns_empty_when_no_titles_match():
+    class _FakeCalibreDB(CalibreDB):
+        def __init__(self, session):
+            self._session = session
+
+        @property
+        def session(self):
+            return self._session
+
+        def common_filters(self, **kwargs):
+            return None
+
+    database = _FakeCalibreDB(_Session([(1, "Book"), (2, "Unique")], []))
+
+    groups, total_groups, total_books = database.find_duplicate_title_groups()
+
+    assert groups == []
+    assert total_groups == 0
+    assert total_books == 0
+
+
 def test_find_duplicate_title_groups_loads_books_for_matched_titles():
     title_rows = [(1, "Book"), (2, "book"), (3, "Unique")]
     books = [
@@ -93,3 +114,57 @@ def test_find_duplicate_title_groups_loads_books_for_matched_titles():
     assert [[book.id for book in group] for group in groups] == [[1, 2]]
     assert total_groups == 1
     assert total_books == 2
+
+
+def _unwrap(func):
+    seen = set()
+    while hasattr(func, "__wrapped__") and func not in seen:
+        seen.add(func)
+        func = func.__wrapped__
+    return func
+
+
+def test_duplicate_books_route_builds_groups_and_default_targets(monkeypatch, app):
+    from cps import web
+
+    book1 = SimpleNamespace(id=1, data=[], authors=[], title="Book")
+    book2 = SimpleNamespace(id=2, data=[object(), object()], authors=[], title="book")
+    book3 = SimpleNamespace(id=3, data=[object()], authors=[], title="Other")
+    book4 = SimpleNamespace(id=4, data=[], authors=[], title="other")
+    groups = [[book1, book2], [book3, book4]]
+
+    monkeypatch.setattr(web, "calibre_db", SimpleNamespace(
+        find_duplicate_title_groups=lambda: (groups, 2, 4),
+    ))
+    monkeypatch.setattr(web, "current_user", SimpleNamespace(
+        role_edit=lambda: True,
+        role_admin=lambda: False,
+        role_delete_books=lambda: True,
+    ))
+    monkeypatch.setattr(web, "render_title_template", lambda template, **kwargs: kwargs)
+
+    with app.test_request_context("/duplicates"):
+        rendered = _unwrap(web.duplicate_books)()
+
+    assert rendered["title"] == "Duplicate Books"
+    assert rendered["page"] == "duplicates"
+    assert rendered["total_groups"] == 2
+    assert rendered["total_books"] == 4
+    assert rendered["can_delete"] is True
+    # The book with the most formats wins; ties fall back to the lowest id.
+    assert [group["target"].id for group in rendered["groups"]] == [2, 3]
+
+
+def test_duplicate_books_route_requires_edit_permission(monkeypatch, app):
+    import pytest
+    from werkzeug.exceptions import Forbidden
+    from cps import web
+
+    monkeypatch.setattr(web, "current_user", SimpleNamespace(
+        role_edit=lambda: False,
+        role_admin=lambda: False,
+    ))
+
+    with app.test_request_context("/duplicates"):
+        with pytest.raises(Forbidden):
+            _unwrap(web.duplicate_books)()
