@@ -67,9 +67,6 @@
               {% if not current_user.is_anonymous and not simple%}
                 <li class="top_tasks"><a id="top_tasks" href="{{url_for('tasks.get_tasks_status')}}"><span class="glyphicon glyphicon-tasks"></span> <span class="hidden-sm">{{_('Tasks')}}</span></a></li>
               {% endif %}
-              {% if not current_user.is_anonymous and (current_user.role_edit() or current_user.role_admin()) %}
-                <li><a id="top_duplicates" href="{{url_for('web.duplicate_books')}}"><span class="glyphicon glyphicon-duplicate"></span> <span class="hidden-sm">{{_('Duplicates')}}</span></a></li>
-              {% endif %}
               {% if current_user.role_admin() %}
                 <li><a id="top_admin" href="{{url_for('admin.admin')}}"><span class="glyphicon glyphicon-dashboard"></span> <span class="hidden-sm">{{_('Admin')}}</span></a></li>
               {% endif %}
@@ -128,6 +125,9 @@
                 {% endfor %}
               {% if not current_user.is_anonymous %}
                 <li id="nav_createshelf" class="create-shelf"><a href="{{url_for('shelf.create_shelf')}}">{{_('Create a Shelf')}}</a></li>
+                {% if current_user.role_edit() or current_user.role_admin() %}
+                <li id="nav_duplicates" {% if page == 'duplicates' %}class="active"{% endif %}><a href="{{url_for('web.duplicate_books')}}"><span class="glyphicon glyphicon-duplicate"></span> {{_('Duplicates')}}</a></li>
+                {% endif %}
                 <li id="nav_about" {% if page == 'stat' %}class="active"{% endif %}><a href="{{url_for('about.stats')}}"><span class="glyphicon glyphicon-info-sign"></span> {{_('About')}}</a></li>
               {% endif %}
               {% endif %}

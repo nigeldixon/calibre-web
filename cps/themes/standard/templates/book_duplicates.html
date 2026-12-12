@@ -2,12 +2,23 @@
 {% import 'image.html' as image %}
 {% block header %}
 <style>
-  .duplicate-cover img {
+  .duplicate-group td.duplicate-cover {
+    width: 60px;
+  }
+  .duplicate-group td.duplicate-cover img {
+    display: block;
+    width: 50px;
+    height: auto;
     max-width: 50px;
     max-height: 75px;
+    object-fit: contain;
+    margin: 0;
   }
   .duplicate-group td {
     vertical-align: middle;
+  }
+  .duplicate-date {
+    white-space: nowrap;
   }
 </style>
 {% endblock %}
@@ -53,7 +64,9 @@
                 <th>{{_('Title')}}</th>
                 <th>{{_('Authors')}}</th>
                 <th>{{_('Formats')}}</th>
-                <th>{{_('Path')}}</th>
+                <th>{{_('Added')}}</th>
+                <th>{{_('Modified')}}</th>
+                <th class="hidden-xs">{{_('Path')}}</th>
                 <th></th>
               </tr>
             </thead>
@@ -84,7 +97,13 @@
                       <span class="text-muted">{{_('None')}}</span>
                     {% endfor %}
                   </td>
-                  <td><code>{{ book.path }}</code></td>
+                  <td class="duplicate-date">
+                    {% if book.timestamp %}{{ book.timestamp|formatdate }}{% else %}<span class="text-muted">–</span>{% endif %}
+                  </td>
+                  <td class="duplicate-date">
+                    {% if book.last_modified %}{{ book.last_modified|formatdate }}{% else %}<span class="text-muted">–</span>{% endif %}
+                  </td>
+                  <td class="hidden-xs"><code>{{ book.path }}</code></td>
                   <td>
                     <a class="btn btn-xs btn-default" target="_blank" rel="noopener"
                        href="{{ url_for('edit-book.show_edit_book', book_id=book.id) }}">
