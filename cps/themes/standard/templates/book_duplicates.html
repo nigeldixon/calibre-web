@@ -1,0 +1,116 @@
+{% extends theme("layout.html") %}
+{% import 'image.html' as image %}
+{% block header %}
+<style>
+  .duplicate-cover img {
+    max-width: 50px;
+    max-height: 75px;
+  }
+  .duplicate-group td {
+    vertical-align: middle;
+  }
+</style>
+{% endblock %}
+{% block body %}
+<div class="discover">
+  <h2 class="{{page}}">{{_(title)}}</h2>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <p class="text-muted">
+    {{_('Books are grouped by title only, ignoring case, accents, punctuation, and extra spaces. Edit a book to remove a false match, or leave the group alone.')}}
+  </p>
+  <div class="row form-group">
+    <a class="btn btn-default" href="{{ url_for('web.duplicate_books') }}">
+      <span class="glyphicon glyphicon-refresh"></span> {{_('Rescan')}}
+    </a>
+  </div>
+
+  {% if not total_groups %}
+    <div class="alert alert-success">{{_('No duplicate titles found.')}}</div>
+  {% else %}
+    <div class="alert alert-info">
+      {{_('Found %(groups)s duplicate title groups covering %(books)s books.', groups=total_groups, books=total_books)}}
+      {% if groups|length < total_groups %}
+        {{_('Showing the first %(shown)s groups.', shown=groups|length)}}
+      {% endif %}
+    </div>
+
+    {% for group in groups %}
+      {% set group_index = loop.index0 %}
+      {% set target_id = group.target.id %}
+      <div class="panel panel-default duplicate-group" data-group-index="{{ group_index }}">
+        <div class="panel-heading">
+          <h3 class="panel-title">
+            {{ group.books[0].title }} <span class="badge">{{ group.books|length }}</span>
+          </h3>
+        </div>
+        <div class="table-responsive">
+          <table class="table table-condensed">
+            <thead>
+              <tr>
+                <th title="{{_('Keep this book')}}">{{_('Keep')}}</th>
+                <th title="{{_('Merge this book into the kept book')}}">{{_('Merge')}}</th>
+                <th>{{_('Cover')}}</th>
+                <th>{{_('Title')}}</th>
+                <th>{{_('Authors')}}</th>
+                <th>{{_('Formats')}}</th>
+                <th>{{_('Path')}}</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for book in group.books %}
+                <tr data-book-id="{{ book.id }}">
+                  <td>
+                    <input type="radio" name="duplicate-target-{{ group_index }}" value="{{ book.id }}"
+                           {% if book.id == target_id %}checked{% endif %}>
+                  </td>
+                  <td>
+                    <input type="checkbox" class="merge-source" value="{{ book.id }}"
+                           {% if book.id != target_id %}checked{% endif %}>
+                  </td>
+                  <td class="duplicate-cover">
+                    <a href="{{ url_for('web.show_book', book_id=book.id) }}">{{ image.book_cover(book) }}</a>
+                  </td>
+                  <td>{{ book.title }}</td>
+                  <td>
+                    {% if book.authors %}
+                      {{ book.authors|map(attribute='name')|join(' & ') }}
+                    {% endif %}
+                  </td>
+                  <td>
+                    {% for data in book.data %}
+                      <span class="label label-info">{{ data.format }}</span>
+                    {% else %}
+                      <span class="text-muted">{{_('None')}}</span>
+                    {% endfor %}
+                  </td>
+                  <td><code>{{ book.path }}</code></td>
+                  <td>
+                    <a class="btn btn-xs btn-default" target="_blank" rel="noopener"
+                       href="{{ url_for('edit-book.show_edit_book', book_id=book.id) }}">
+                      <span class="glyphicon glyphicon-pencil"></span> {{_('Edit')}}
+                    </a>
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <div class="panel-footer">
+          <button type="button" class="btn btn-danger merge-group" data-group="{{ group_index }}"
+                  {% if not can_delete %}disabled{% endif %}>
+            <span class="glyphicon glyphicon-duplicate"></span> {{_('Merge selected into kept book')}}
+          </button>
+          {% if not can_delete %}
+            <span class="text-warning">{{_('You need permission to delete books to merge them.')}}</span>
+          {% endif %}
+          <span class="merge-status text-muted"></span>
+        </div>
+      </div>
+    {% endfor %}
+  {% endif %}
+</div>
+{% endblock %}
+{% block js %}
+<script src="{{ url_for('static', filename='js/duplicates.js') }}"></script>
+{% endblock %}

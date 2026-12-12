@@ -88,6 +88,9 @@
               {% if not current_user.is_anonymous and not simple%}
                 <li class="top_tasks"><span class="top-tasks-label">{{_('Manage')}}</span><a id="top_tasks" class="tasks-btn-tooltip" href="{{url_for('tasks.get_tasks_status')}}" data-toggle="tooltip" title="{{_('Tasks')}}" data-placement="bottom" data-viewport="#main-nav"><span class="glyphicon glyphicon-tasks"></span> <span class="hidden-sm">{{_('Tasks')}}</span></a></li>
               {% endif %}
+              {% if not current_user.is_anonymous and (current_user.role_edit() or current_user.role_admin()) %}
+                <li><a id="top_duplicates" class="tasks-btn-tooltip" href="{{url_for('web.duplicate_books')}}" data-toggle="tooltip" title="{{_('Duplicate books')}}" data-placement="bottom" data-viewport="#main-nav"><span class="glyphicon glyphicon-duplicate"></span> <span class="hidden-sm">{{_('Duplicates')}}</span></a></li>
+              {% endif %}
               {% if current_user.role_admin() %}
                 <li class="top_admin"><a id="top_admin" class="admin-btn-tooltip" href="{{url_for('admin.admin')}}" data-toggle="tooltip" title="{{_('Settings')}}" data-placement="bottom" data-viewport="#main-nav"><span class="glyphicon glyphicon-dashboard"></span> <span class="hidden-sm">{{_('Admin')}}</span></a></li>
               {% endif %}

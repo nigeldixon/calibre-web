@@ -553,42 +553,88 @@ def read_selected_books():
 @user_login_required
 @edit_required
 def merge_list_book():
-    vals = request.get_json().get('Merge_books')
-    to_file = list()
-    if vals:
-        # load all formats from target book
-        to_book = calibre_db.get_book(vals[0])
-        vals.pop(0)
-        if to_book:
-            for file in to_book.data:
-                to_file.append(file.format)
-            to_name = helper.get_valid_filename(to_book.title,
-                                                chars=96) + ' - ' + helper.get_valid_filename(to_book.authors[0].name,
-                                                                                              chars=96)
-            for book_id in vals:
-                from_book = calibre_db.get_book(book_id)
-                if from_book:
-                    for element in from_book.data:
-                        if element.format not in to_file:
-                            # create new data entry with: book_id, book_format, uncompressed_size, name
-                            filepath_new = os.path.normpath(os.path.join(config.get_book_path(),
-                                                                         to_book.path,
-                                                                         to_name + "." + element.format.lower()))
-                            filepath_old = os.path.normpath(os.path.join(config.get_book_path(),
-                                                                         from_book.path,
-                                                                         element.name + "." + element.format.lower()))
-                            copyfile(filepath_old, filepath_new)
-                            to_book.data.append(db.Data(to_book.id,
-                                                        element.format,
-                                                        element.uncompressed_size,
-                                                        to_name))
-                            to_file.append(element.format)
-                    to_book.last_modified = datetime.now(timezone.utc)
-                    calibre_db.set_metadata_dirty(to_book.id)
-                    calibre_db.session.commit()
-                    check_delete_book([from_book.id], "", True)
-                    return make_response(jsonify(success=True))
-    return ""
+    payload = request.get_json(silent=True)
+    vals = payload.get('Merge_books') if isinstance(payload, dict) else None
+    if not isinstance(vals, list) or len(vals) < 2:
+        return make_response(jsonify(success=False, error=_("Select at least two books to merge")), 400)
+    if not current_user.role_delete_books():
+        return make_response(jsonify(success=False, error=_("You are missing permissions to delete books")), 403)
+
+    to_book = calibre_db.get_book(vals[0])
+    if not to_book:
+        return make_response(jsonify(success=False, error=_("The book to keep was not found")), 404)
+
+    source_books = []
+    for book_id in vals[1:]:
+        book = calibre_db.get_book(book_id)
+        if book and book.id != to_book.id and all(book.id != source.id for source in source_books):
+            source_books.append(book)
+    if not source_books:
+        return make_response(jsonify(success=False, error=_("No books to merge were found")), 404)
+    source_ids = [book.id for book in source_books]
+
+    to_file = {file.format for file in to_book.data}
+    author_name = to_book.authors[0].name if to_book.authors else ""
+    to_name = helper.get_valid_filename(to_book.title, chars=96)
+    if author_name:
+        to_name += ' - ' + helper.get_valid_filename(author_name, chars=96)
+
+    copied_files = []
+    try:
+        calibre_db.create_functions(config)
+        for from_book in source_books:
+            for element in from_book.data:
+                if element.format in to_file:
+                    continue
+                # create new data entry with: book_id, book_format, uncompressed_size, name
+                filepath_new = os.path.normpath(os.path.join(config.get_book_path(),
+                                                             to_book.path,
+                                                             to_name + "." + element.format.lower()))
+                filepath_old = os.path.normpath(os.path.join(config.get_book_path(),
+                                                             from_book.path,
+                                                             element.name + "." + element.format.lower()))
+                existed = os.path.exists(filepath_new)
+                copyfile(filepath_old, filepath_new)
+                if not existed:
+                    copied_files.append(filepath_new)
+                to_book.data.append(db.Data(to_book.id,
+                                            element.format,
+                                            element.uncompressed_size,
+                                            to_name))
+                to_file.add(element.format)
+        to_book.last_modified = datetime.now(timezone.utc)
+        calibre_db.set_metadata_dirty(to_book.id)
+        calibre_db.session.commit()
+    except Exception as ex:
+        calibre_db.session.rollback()
+        for copied_file in copied_files:
+            try:
+                os.remove(copied_file)
+            except OSError:
+                pass
+        log.error_or_exception(ex)
+        return make_response(jsonify(success=False,
+                                     error=_("Merge failed. Check the server log for details.")), 500)
+
+    merged_ids = []
+    delete_failed = False
+    for book_id in source_ids:
+        result = delete_book_from_table(book_id)
+        if result and result.get("type") == "danger":
+            delete_failed = True
+        else:
+            kobo_sync_status.remove_synced_book(book_id)
+            merged_ids.append(book_id)
+
+    if config.config_use_google_drive:
+        gdriveutils.updateGdriveCalibreFromLocal()
+
+    if delete_failed:
+        return make_response(jsonify(success=False,
+                                     error=_("Some books could not be removed after merging."),
+                                     failed=[book_id for book_id in source_ids if book_id not in merged_ids],
+                                     merged=merged_ids), 500)
+    return make_response(jsonify(success=True, merged=merged_ids))
 
 
 @editbook.route("/ajax/xchange", methods=['POST'])
