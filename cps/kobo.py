@@ -55,7 +55,8 @@ from sqlalchemy.sql.expression import and_, or_
 from sqlalchemy.exc import IntegrityError, OperationalError, StatementError
 from sqlalchemy.orm.exc import StaleDataError
 
-from . import config, logger, kobo_auth, db, calibre_db, helper, shelf as shelf_lib, ub, csrf, kobo_sync_status
+from . import config, logger, kobo_auth, db, calibre_db, helper, shelf as shelf_lib, ub, csrf, kobo_sync_status, \
+    kobo_store_import
 from . import isoLanguages, limiter
 from .epub import get_epub_layout
 from . import epub_chapters
@@ -806,6 +807,7 @@ def generate_sync_response(sync_token, sync_results, set_cont=False):
             store_sync_results = store_response.json()
             store_sync_results = _filter_duplicate_store_results(
                 store_sync_results, _local_kobo_identifier_values())
+            kobo_store_import.capture_store_sync_results(store_sync_results, current_user)
             sync_results += store_sync_results
             sync_token.merge_from_store_response(store_response)
             extra_headers["x-kobo-sync"] = store_response.headers.get("x-kobo-sync")

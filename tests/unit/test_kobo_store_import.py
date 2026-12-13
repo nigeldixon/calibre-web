@@ -1,0 +1,616 @@
+"""Tests for importing Kobo store purchases into the local library."""
+import os
+import sys
+import types
+from datetime import datetime
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import scoped_session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+try:
+    import jsonschema  # noqa: F401
+except ImportError:
+    jsonschema = types.ModuleType("jsonschema")
+    jsonschema.validate = lambda *args, **kwargs: None
+    exceptions = types.ModuleType("jsonschema.exceptions")
+    exceptions.ValidationError = Exception
+    jsonschema.exceptions = exceptions
+    sys.modules["jsonschema"] = jsonschema
+    sys.modules["jsonschema.exceptions"] = exceptions
+
+from cps import db, kobo_store_import
+
+
+def _store_item(**overrides):
+    metadata = {
+        "Title": "A Store Book",
+        "Contributors": ["Jane Doe"],
+        "Language": "en-US",
+        "PublicationDate": "2020-02-03T00:00:00Z",
+        "Series": {"Name": "A Series", "Number": 2},
+        "Publisher": {"Name": "Store Press"},
+        "Description": "<p>A description</p>",
+        "ExternalIds": [{"Name": "ISBN", "Value": "978-1"}],
+        "DownloadUrls": [
+            {"Format": "EPUB", "Url": "https://store.example/book.epub"},
+            {"Format": "KEPUB", "Url": "/v1/library/download/store-guid"},
+        ],
+    }
+    metadata.update(overrides.pop("metadata", {}))
+    item = {
+        "NewEntitlement": {
+            "BookEntitlement": {
+                "Id": "Store-GUID",
+                "Accessibility": "Full",
+            },
+            "BookMetadata": metadata,
+        }
+    }
+    item.update(overrides)
+    return item
+
+
+def test_extract_store_candidates_prefers_kepub_and_keeps_ids():
+    candidates = kobo_store_import.extract_store_import_candidates([_store_item()])
+
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert candidate["title"] == "A Store Book"
+    assert candidate["entitlement_id"] == "Store-GUID"
+    assert candidate["store_ids"] == ["Store-GUID"]
+    assert candidate["product_id"] == "Store-GUID"
+    assert candidate["download"] == {
+        "format": "KEPUB",
+        "extension": "kepub",
+        "url": "https://storeapi.kobo.com/v1/library/download/store-guid",
+        "drm": None,
+    }
+
+
+def test_extract_store_candidates_skips_preview_and_keeps_book_without_url():
+    preview = _store_item()
+    preview["NewEntitlement"]["BookEntitlement"]["Accessibility"] = "Preview"
+    no_download = _store_item(metadata={"DownloadUrls": []})
+
+    candidates = kobo_store_import.extract_store_import_candidates([preview, no_download])
+    assert len(candidates) == 1
+    assert candidates[0]["entitlement_id"] == "Store-GUID"
+    assert candidates[0]["download"] is None
+    assert kobo_store_import.extract_store_import_candidates("not-a-list") == []
+
+
+def test_extract_store_candidates_uses_revision_id_as_product_id():
+    item = _store_item(metadata={"RevisionId": "revision-1"})
+
+    candidate = kobo_store_import.extract_store_import_candidates([item])[0]
+
+    assert candidate["product_id"] == "revision-1"
+    assert candidate["store_ids"] == ["Store-GUID", "revision-1"]
+
+
+def test_extract_store_candidates_ignores_other_commands():
+    assert kobo_store_import.extract_store_import_candidates([
+        {"ChangedProductMetadata": {"BookMetadata": {"Title": "No entitlement"}}},
+        {"ChangedReadingState": {"ReadingState": {"EntitlementId": "x"}}},
+        "not-an-item",
+        {"NewEntitlement": {"BookMetadata": {}}},
+        {"NewEntitlement": {"BookEntitlement": {"Id": "x"}}},
+        {"NewEntitlement": {"BookMetadata": {"Title": "x"}, "BookEntitlement": {}}},
+    ]) == []
+    assert kobo_store_import._entitlement_ids(None, {"Id": "x"}) == ["x"]
+
+
+def test_extract_store_candidates_deduplicates_entitlement_ids():
+    item = _store_item()
+
+    candidates = kobo_store_import.extract_store_import_candidates([item, item])
+
+    assert len(candidates) == 1
+
+
+def test_select_download_url_handles_content_urls_and_unknown_formats():
+    metadata = {
+        "ContentUrls": [
+            {"UrlFormat": "PDF", "DownloadUrl": "https://example/book.pdf"},
+            {"Url": "https://example/book.kepub.epub"},
+        ]
+    }
+
+    assert kobo_store_import._select_download_url(metadata) == {
+        "format": "KEPUB",
+        "extension": "kepub",
+        "url": "https://example/book.kepub.epub",
+        "drm": None,
+    }
+    assert kobo_store_import._select_download_url({"ContentUrls": [{"Format": "ZIP"}]}) is None
+    assert kobo_store_import._select_download_url(
+        {"DownloadUrls": [{"Format": "PDF", "Url": "https://example/book.pdf"}]}) is None
+    assert kobo_store_import._select_download_url({"DownloadUrls": [
+        {"Format": "EPUB", "Url": "https://example/book.acsm", "DrmType": "AdobeDrm"},
+        {"Format": "KEPUB", "Url": "https://example/book.kepub", "DrmType": "KDRM"},
+    ]})["format"] == "KEPUB"
+
+
+def test_language_codes_are_stored_in_calibre_three_letter_form():
+    assert kobo_store_import._language_code({"Language": "en-US"}) == "eng"
+    assert kobo_store_import._language_code({"Language": "eng"}) == "eng"
+    assert kobo_store_import._language_code({"Language": "xx-YY"}) is None
+    assert kobo_store_import._language_code({}) is None
+
+
+def test_metadata_helpers_handle_alternate_store_shapes():
+    assert kobo_store_import._author_names({
+        "Contributors": "Solo Author",
+        "ContributorRoles": [{"Name": "Role Author"}],
+        "Author": "Fallback Author",
+    }) == ["Solo Author", "Role Author", "Fallback Author"]
+    assert kobo_store_import._author_names({"Contributors": [{"Name": "Dict Author"}, "Text Author"]}) == [
+        "Dict Author", "Text Author"]
+    assert kobo_store_import._author_names({"Contributors": ["Jane Doe", "jane doe"]}) == ["Jane Doe"]
+    assert kobo_store_import._series_details({"Series": "not-a-dict"}) == (None, None)
+    assert kobo_store_import._series_details({"Series": {"Name": "", "Number": 1}}) == (None, None)
+    assert kobo_store_import._series_details({"Series": {"Name": "S", "NumberFloat": 1.5}}) == ("S", "1.5")
+    assert kobo_store_import._series_details({"Series": {"Name": "S", "Number": " 2 "}}) == ("S", "2")
+    assert kobo_store_import._series_details({"Series": {"Name": "S", "Number": [1]}}) == ("S", None)
+    assert kobo_store_import._publisher_name({"Publisher": "Store Press"}) == "Store Press"
+    assert kobo_store_import._publication_date({}) == db.Books.DEFAULT_PUBDATE
+    assert kobo_store_import._publication_date({"PublicationDate": "not-a-date"}) == db.Books.DEFAULT_PUBDATE
+    assert kobo_store_import._publication_date({"PublicationDate": "2020-02-03"}) == datetime(2020, 2, 3)
+    assert kobo_store_import._external_identifiers({"ExternalIds": {"ISBN": "123", "bad": ""}}) == [
+        ("123", "isbn")]
+    assert kobo_store_import._external_identifiers({"ExternalIds": ["not-a-dict"]}) == []
+
+
+def test_download_selection_ignores_malformed_entries():
+    assert kobo_store_import._select_download_url({}) is None
+    assert kobo_store_import._select_download_url({"DownloadUrls": [
+        "not-a-dict", {"Format": "EPUB"}, {"Format": "ZIP", "Url": "https://example/book.zip"},
+    ]}) is None
+    assert kobo_store_import._select_download_url({"DownloadUrls": [
+        {"Format": "MOBI", "Url": "https://example/book.epub"},
+    ]})["format"] == "EPUB"
+
+
+def test_capture_requires_the_feature_and_upload_permission(monkeypatch, app):
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_store_import", False, raising=False)
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_proxy", True, raising=False)
+    user = SimpleNamespace(name="reader", role_upload=lambda: True)
+    with app.test_request_context("/kobo/token/v1/library/sync"):
+        assert kobo_store_import.capture_store_sync_results([_store_item()], user) == []
+
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_store_import", True, raising=False)
+    user = SimpleNamespace(name="reader", role_upload=lambda: False)
+    with app.test_request_context("/kobo/token/v1/library/sync"):
+        assert kobo_store_import.capture_store_sync_results([_store_item()], user) == []
+
+
+def test_capture_queues_full_entitlement_once(monkeypatch, app):
+    queued = []
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_store_import", True, raising=False)
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo_store_import, "_mapped_store_ids", lambda ids: set())
+    monkeypatch.setattr(kobo_store_import.WorkerThread, "add",
+                        lambda user, task, hidden=False: queued.append((user, task, hidden)))
+    kobo_store_import._in_flight.clear()
+
+    user = SimpleNamespace(name="reader", role_upload=lambda: True)
+    with app.test_request_context(
+            "/kobo/token/v1/library/sync",
+            headers={"Authorization": "Bearer token", "X-Kobo-DeviceId": "device",
+                     "Cookie": "should-not-be-copied"}):
+        first = kobo_store_import.capture_store_sync_results([_store_item()], user)
+        second = kobo_store_import.capture_store_sync_results([_store_item()], user)
+
+    assert first == ["Store-GUID"]
+    assert second == []
+    assert len(queued) == 1
+    assert queued[0][0] == "reader"
+    task = queued[0][1]
+    assert task.headers == {"authorization": "Bearer token", "x-kobo-deviceid": "device"}
+    kobo_store_import._release("Store-GUID")
+
+
+def test_capture_skips_books_already_mapped(monkeypatch, app):
+    queued = []
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_store_import", True, raising=False)
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo_store_import, "_mapped_store_ids", lambda ids: {"store-guid"})
+    monkeypatch.setattr(kobo_store_import.WorkerThread, "add",
+                        lambda *args, **kwargs: queued.append(args))
+    kobo_store_import._in_flight.clear()
+
+    user = SimpleNamespace(name="reader", role_upload=lambda: True)
+    with app.test_request_context("/kobo/token/v1/library/sync"):
+        assert kobo_store_import.capture_store_sync_results([_store_item()], user) == []
+
+    assert queued == []
+
+
+def test_capture_does_not_fail_sync_when_queueing_fails(monkeypatch, app):
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_store_import", True, raising=False)
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo_store_import, "_mapped_store_ids", lambda ids: set())
+
+    def fail_add(*args, **kwargs):
+        raise RuntimeError("queue unavailable")
+
+    monkeypatch.setattr(kobo_store_import.WorkerThread, "add", fail_add)
+    kobo_store_import._in_flight.clear()
+    user = SimpleNamespace(name="reader", role_upload=lambda: True)
+
+    with app.test_request_context("/kobo/token/v1/library/sync"):
+        assert kobo_store_import.capture_store_sync_results([_store_item()], user) == []
+
+    assert "store-guid" not in kobo_store_import._in_flight
+
+
+@pytest.fixture
+def local_db(tmp_path, monkeypatch):
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    with engine.connect() as connection:
+        connection.execute(text("ATTACH DATABASE ':memory:' AS calibre"))
+    tables = [
+        db.Books.__table__, db.Authors.__table__, db.Series.__table__,
+        db.Publishers.__table__, db.Languages.__table__, db.Comments.__table__,
+        db.Data.__table__, db.Identifiers.__table__,
+        db.books_authors_link, db.books_series_link, db.books_publishers_link,
+        db.books_languages_link, db.books_tags_link, db.books_ratings_link,
+    ]
+    db.Base.metadata.create_all(engine, tables=tables)
+    session = scoped_session(sessionmaker(bind=engine))
+    monkeypatch.setattr(kobo_store_import.config, "get_book_path", lambda: str(tmp_path))
+    monkeypatch.setattr(kobo_store_import.config, "config_unicode_filename", False, raising=False)
+    yield SimpleNamespace(session=session)
+    session.remove()
+    engine.dispose()
+
+
+def test_create_local_book_preserves_download_and_maps_store_id(local_db, tmp_path):
+    payload = _store_item()["NewEntitlement"]["BookMetadata"]
+    temp_file = tmp_path / "download"
+    temp_file.write_bytes(b"PK\x03\x04book-bytes")
+
+    book, destination = kobo_store_import.create_local_book(
+        local_db, payload, "Store-GUID", str(temp_file), "KEPUB")
+
+    assert book.title == "A Store Book"
+    assert book.uuid == "Store-GUID"
+    assert book.path == "Jane Doe/A Store Book"
+    assert book.series_index == "2"
+    assert [author.name for author in book.authors] == ["Jane Doe"]
+    assert [publisher.name for publisher in book.publishers] == ["Store Press"]
+    assert [language.lang_code for language in book.languages] == ["eng"]
+    assert [comment.text for comment in book.comments] == ["<p>A description</p>"]
+    assert [(data.format, data.name) for data in book.data] == [("KEPUB", "A Store Book")]
+    assert sorted((identifier.type, identifier.val) for identifier in book.identifiers) == [
+        ("isbn", "978-1"),
+        ("kobo", "Store-GUID"),
+    ]
+    assert os.path.basename(destination) == "A Store Book.kepub"
+    with open(destination, "rb") as handle:
+        assert handle.read() == b"PK\x03\x04book-bytes"
+
+
+def test_create_local_book_stores_epub3_as_epub_for_kobo_sync(local_db, tmp_path):
+    payload = _store_item()["NewEntitlement"]["BookMetadata"]
+    temp_file = tmp_path / "download"
+    temp_file.write_bytes(b"PK\x03\x04book-bytes")
+
+    book, _ = kobo_store_import.create_local_book(
+        local_db, payload, "Store-GUID", str(temp_file), "EPUB3")
+
+    assert [data.format for data in book.data] == ["EPUB"]
+
+
+def test_create_local_book_keeps_one_identifier_per_type(local_db, tmp_path):
+    payload = _store_item()["NewEntitlement"]["BookMetadata"]
+    payload["ExternalIds"] = [
+        {"Name": "ISBN", "Value": "978-1"},
+        {"Name": "isbn", "Value": "978-2"},
+        {"Name": "kobo", "Value": "a-different-store-id"},
+    ]
+    temp_file = tmp_path / "download"
+    temp_file.write_bytes(b"PK\x03\x04book-bytes")
+
+    book, _ = kobo_store_import.create_local_book(
+        local_db, payload, "Store-GUID", str(temp_file), "KEPUB")
+
+    assert sorted((identifier.type, identifier.val) for identifier in book.identifiers) == [
+        ("isbn", "978-1"),
+        ("kobo", "Store-GUID"),
+    ]
+
+
+def test_create_local_book_avoids_path_collisions(local_db, tmp_path):
+    payload = _store_item()["NewEntitlement"]["BookMetadata"]
+    first = tmp_path / "first"
+    first.write_bytes(b"PK\x03\x04one")
+    kobo_store_import.create_local_book(local_db, payload, "Store-GUID", str(first), "EPUB")
+
+    second = tmp_path / "second"
+    second.write_bytes(b"PK\x03\x04two")
+    book, _ = kobo_store_import.create_local_book(
+        local_db, payload, "Store-GUID-2", str(second), "EPUB")
+
+    assert book.path == "Jane Doe/A Store Book (2)"
+    assert (tmp_path / "Jane Doe" / "A Store Book (2)" / "A Store Book (2).epub").is_file()
+
+
+def test_download_store_book_streams_and_rejects_html(monkeypatch, tmp_path):
+    class Response:
+        is_redirect = False
+
+        def __init__(self, content_type, chunks):
+            self.headers = {"Content-Type": content_type}
+            self._chunks = chunks
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size):
+            return iter(self._chunks)
+
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append((url, kwargs))
+        return Response("application/epub+zip", [b"PK", b"\x03\x04"])
+
+    monkeypatch.setattr(kobo_store_import.requests, "get", fake_get)
+    destination = tmp_path / "book.epub"
+    kobo_store_import.download_store_book(
+        "https://store.example/book", {"authorization": "Bearer token"}, str(destination))
+    assert destination.read_bytes() == b"PK\x03\x04"
+    assert calls[0][1]["headers"]["x-amz-request-payer"] == "requester"
+    # Third-party storage must not receive the Kobo device credentials.
+    assert "authorization" not in calls[0][1]["headers"]
+
+    kobo_destination = tmp_path / "kobo-book.epub"
+    kobo_store_import.download_store_book(
+        "https://storeapi.kobo.com/v1/library/download/x",
+        {"authorization": "Bearer token", "x-kobo-deviceid": "device"},
+        str(kobo_destination))
+    assert calls[1][1]["headers"]["authorization"] == "Bearer token"
+    assert calls[1][1]["headers"]["x-kobo-deviceid"] == "device"
+    assert kobo_store_import._is_kobo_url("https://download.kobobooks.com/book")
+    assert not kobo_store_import._is_kobo_url("https://notkobo.example/book")
+
+    monkeypatch.setattr(kobo_store_import.requests, "get",
+                        lambda *args, **kwargs: Response("application/epub+zip", [b""]))
+    with pytest.raises(ValueError):
+        kobo_store_import.download_store_book(
+            "https://storeapi.kobo.com/book", {}, str(tmp_path / "empty.epub"))
+    assert not (tmp_path / "empty.epub").exists()
+
+    monkeypatch.setattr(kobo_store_import.requests, "get",
+                        lambda *args, **kwargs: Response("text/html", [b"<html>"]))
+    with pytest.raises(ValueError):
+        kobo_store_import.download_store_book(
+            "https://store.example/book", {}, str(tmp_path / "bad.epub"))
+    assert not (tmp_path / "bad.epub").exists()
+
+    monkeypatch.setattr(kobo_store_import.requests, "get",
+                        lambda *args, **kwargs: Response("application/octet-stream", [b"not-a-zip"]))
+    with pytest.raises(ValueError):
+        kobo_store_import.download_store_book(
+            "https://store.example/book", {}, str(tmp_path / "text.epub"))
+    assert not (tmp_path / "text.epub").exists()
+
+
+def test_download_store_book_drops_kobo_credentials_after_redirect(monkeypatch, tmp_path):
+    calls = []
+
+    class Redirect:
+        is_redirect = True
+        headers = {"Location": "https://bucket.s3.example/book.epub"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+    class Book:
+        is_redirect = False
+        headers = {"Content-Type": "application/epub+zip"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size):
+            return iter([b"PK\x03\x04"])
+
+    def fake_get(url, **kwargs):
+        calls.append((url, kwargs))
+        return Redirect() if len(calls) == 1 else Book()
+
+    monkeypatch.setattr(kobo_store_import.requests, "get", fake_get)
+    destination = tmp_path / "book.epub"
+    kobo_store_import.download_store_book(
+        "https://storeapi.kobo.com/v1/library/download/x",
+        {"authorization": "Bearer token", "x-kobo-deviceid": "device"}, str(destination))
+
+    assert calls[1][0] == "https://bucket.s3.example/book.epub"
+    assert "authorization" not in calls[1][1]["headers"]
+    assert "x-kobo-deviceid" not in calls[1][1]["headers"]
+    assert calls[1][1]["headers"]["x-amz-request-payer"] == "requester"
+    assert destination.read_bytes() == b"PK\x03\x04"
+
+
+def test_download_store_book_rejects_redirect_loops(monkeypatch, tmp_path):
+    class Redirect:
+        is_redirect = True
+        headers = {"Location": "https://storeapi.kobo.com/v1/library/download/x"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(kobo_store_import.requests, "get", lambda *args, **kwargs: Redirect())
+    destination = tmp_path / "book.epub"
+
+    with pytest.raises(ValueError):
+        kobo_store_import.download_store_book(
+            "https://storeapi.kobo.com/v1/library/download/x", {}, str(destination))
+    assert not destination.exists()
+
+    class NoLocation(Redirect):
+        headers = {}
+
+    monkeypatch.setattr(kobo_store_import.requests, "get", lambda *args, **kwargs: NoLocation())
+    with pytest.raises(ValueError):
+        kobo_store_import.download_store_book(
+            "https://storeapi.kobo.com/v1/library/download/x", {}, str(destination))
+    assert not destination.exists()
+
+
+def test_fetch_store_download_uses_content_access_endpoint(monkeypatch):
+    requests = []
+
+    class Response:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, **kwargs):
+        requests.append((url, kwargs))
+        if len(requests) == 1:
+            return Response(404, {})
+        return Response(200, {"ContentUrls": [
+            {"UrlFormat": "KEPUB", "Url": "https://storeapi.kobo.com/download/1"},
+        ]})
+
+    monkeypatch.setattr(kobo_store_import.requests, "get", fake_get)
+
+    download = kobo_store_import.fetch_store_download(
+        "product/1", {"authorization": "Bearer token"})
+
+    assert download["format"] == "KEPUB"
+    assert requests[0][0] == "https://storeapi.kobo.com/v1/products/books/product%2F1/access"
+    assert requests[1][1]["params"] == {"DisplayProfile": "Android"}
+    assert kobo_store_import.fetch_store_download(None, {}) is None
+
+    def failing_get(*args, **kwargs):
+        raise kobo_store_import.requests.ConnectionError("offline")
+
+    monkeypatch.setattr(kobo_store_import.requests, "get", failing_get)
+    assert kobo_store_import.fetch_store_download("product-1", {}) is None
+
+
+def test_mapped_store_ids_reads_local_identifiers(local_db, tmp_path):
+    payload = _store_item()["NewEntitlement"]["BookMetadata"]
+    temp_file = tmp_path / "download"
+    temp_file.write_bytes(b"PK\x03\x04book-bytes")
+    kobo_store_import.create_local_book(
+        local_db, payload, "Store-GUID", str(temp_file), "KEPUB")
+
+    assert kobo_store_import._mapped_store_ids(["Store-GUID", "other"], local_db) == {"store-guid"}
+    assert kobo_store_import._mapped_store_ids([], local_db) == set()
+
+
+def test_schedule_releases_claim_when_worker_add_fails(monkeypatch):
+    candidate = kobo_store_import.extract_store_import_candidates([_store_item()])[0]
+    user = SimpleNamespace(name="reader")
+
+    def fail_add(*args, **kwargs):
+        raise RuntimeError("queue unavailable")
+
+    monkeypatch.setattr(kobo_store_import.WorkerThread, "add", fail_add)
+    kobo_store_import._in_flight.clear()
+
+    with pytest.raises(RuntimeError):
+        kobo_store_import.schedule_store_import(candidate, user, {})
+
+    assert "store-guid" not in kobo_store_import._in_flight
+
+
+def test_task_imports_downloaded_book_and_skips_duplicates(monkeypatch, local_db, tmp_path):
+    metadata = _store_item()["NewEntitlement"]["BookMetadata"]
+    local_db.create_functions = lambda config=None: None
+    downloads = []
+
+    def fake_download(url, headers, destination):
+        with open(destination, "wb") as target:
+            target.write(b"PK\x03\x04book-bytes")
+        downloads.append(url)
+
+    monkeypatch.setattr(kobo_store_import.db, "CalibreDB", lambda _app: local_db)
+    monkeypatch.setattr(kobo_store_import.config, "get_book_path", lambda: str(tmp_path))
+    monkeypatch.setattr(kobo_store_import, "download_store_book", fake_download)
+    monkeypatch.setattr(kobo_store_import, "_select_download_url", lambda _metadata: {
+        "format": "KEPUB", "extension": "kepub",
+        "url": "https://storeapi.kobo.com/v1/library/download/store-guid", "drm": None,
+    })
+
+    first = kobo_store_import.TaskKoboStoreImport(
+        "A Store Book", metadata, "Store-GUID", "Store-GUID", {})
+    kobo_store_import._in_flight.add("store-guid")
+    first.run(None)
+
+    assert first.stat == 3  # STAT_FINISH_SUCCESS
+    assert first.book_id is not None
+    assert "store-guid" not in kobo_store_import._in_flight
+
+    second = kobo_store_import.TaskKoboStoreImport(
+        "A Store Book", metadata, "Store-GUID", "Store-GUID", {})
+    kobo_store_import._in_flight.add("store-guid")
+    second.run(None)
+
+    assert second.stat == 3
+    assert second.book_id is None
+    assert len(downloads) == 2
+    assert local_db.session.query(db.Books).count() == 1
+
+
+def test_create_local_book_requires_a_title_and_falls_back_to_unknown_author(local_db, tmp_path):
+    temp_file = tmp_path / "download"
+    temp_file.write_bytes(b"PK\x03\x04book-bytes")
+    with pytest.raises(ValueError):
+        kobo_store_import.create_local_book(local_db, {}, "Store-GUID", str(temp_file), "KEPUB")
+
+    payload = _store_item()["NewEntitlement"]["BookMetadata"]
+    payload.pop("Contributors")
+    book, _ = kobo_store_import.create_local_book(
+        local_db, payload, "Store-GUID", str(temp_file), "KEPUB")
+    assert [author.name for author in book.authors] == ["Unknown"]
+
+
+def test_task_releases_in_flight_marker_on_failure(monkeypatch):
+    monkeypatch.setattr(kobo_store_import.config, "get_book_path", lambda: "/does/not/exist")
+    monkeypatch.setattr(kobo_store_import, "_select_download_url", lambda metadata: None)
+    monkeypatch.setattr(kobo_store_import, "fetch_store_download",
+                        lambda product_id, headers: None)
+    task = kobo_store_import.TaskKoboStoreImport("A", {}, "Store-GUID", "Store-GUID", {})
+    kobo_store_import._in_flight.add("store-guid")
+
+    task.run(None)
+
+    assert task.stat == 1  # STAT_FAIL
+    assert "store-guid" not in kobo_store_import._in_flight
