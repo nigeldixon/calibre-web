@@ -50,6 +50,7 @@ log = logger.create()
 KOBO_IDENTIFIER_TYPE = "kobo"
 KOBO_STOREAPI_URL = "https://storeapi.kobo.com/"
 KOBO_CONTENT_ACCESS_URL = KOBO_STOREAPI_URL + "v1/products/books/{}/access"
+KOBO_IMAGE_URL = "https://cdn.kobo.com/book-images/{image_id}/{width}/{height}/false/image.jpg"
 
 # Store formats in the order we prefer them. KEPUB is the format Nickel can
 # display with its own reading features, so it wins over the plain EPUB entry.
@@ -274,6 +275,51 @@ def _external_identifiers(metadata):
     return identifiers
 
 
+def _cover_image_url(metadata):
+    if not isinstance(metadata, dict):
+        return None
+    images = metadata.get("Images")
+    if isinstance(images, list):
+        for image in images:
+            if not isinstance(image, dict):
+                continue
+            url = _normalize_text(image.get("ImageUrl") or image.get("Url"))
+            if url:
+                return url
+    image_id = _normalize_text(metadata.get("CoverImageId") or metadata.get("ImageId"))
+    if image_id:
+        return KOBO_IMAGE_URL.format(
+            image_id=quote(image_id, safe=""),
+            width=1650, height=2200)
+    return None
+
+
+def _download_cover(metadata, headers, destination):
+    url = _cover_image_url(metadata)
+    if not url:
+        return False
+    try:
+        response = requests.get(url, headers=_download_headers(url, headers),
+                                timeout=(5, 20), allow_redirects=True)
+        if response.status_code != 200 or not response.content:
+            return False
+        content_type = (response.headers.get("content-type") or "").lower()
+        if content_type and not content_type.startswith("image/"):
+            return False
+        with open(destination, "wb") as cover_file:
+            cover_file.write(response.content)
+        return True
+    except Exception as exc:
+        log.debug("Kobo: could not download cover for '%s': %s",
+                  metadata.get("Title"), exc)
+        try:
+            if os.path.exists(destination):
+                os.unlink(destination)
+        except OSError:
+            pass
+        return False
+
+
 def _candidate_from_payload(payload):
     if not isinstance(payload, dict):
         return None
@@ -402,6 +448,64 @@ def schedule_store_import(candidate, user, headers):
     return True
 
 
+class TaskKoboStoreImport(CalibreTask):
+    """Import store metadata (and cover) for one Kobo store entitlement.
+
+    The DRM'd book file is intentionally not downloaded/stored. The local record
+    holds editable Calibre metadata and a ``kobo`` identifier; when the store
+    entitlement is seen during sync, local metadata is overlaid but the store's
+    own download URLs/IDs are kept so Kobo supplies the actual file.
+    """
+
+    def __init__(self, title, metadata, entitlement_id, product_id, headers):
+        super(TaskKoboStoreImport, self).__init__("Import from Kobo Store")
+        self.title = title
+        self.metadata = metadata
+        self.entitlement_id = entitlement_id
+        self.product_id = product_id
+        self.headers = dict(headers or {})
+        self.book_id = None
+
+    def run(self, worker_thread):
+        from cps import app
+
+        try:
+            if not config.get_book_path():
+                self._handleError("Calibre library path is not configured")
+                return
+
+            with app.app_context():
+                local_db = db.CalibreDB(app)
+                local_db.create_functions(config)
+                if _mapped_store_ids([self.entitlement_id], local_db):
+                    log.info("Kobo: store book '%s' was imported by another request", self.title)
+                    self._handleSuccess()
+                    return
+                book, _destination = create_local_book(
+                    local_db, self.metadata, self.entitlement_id,
+                    file_path=None, book_format=None, headers=self.headers)
+                self.book_id = book.id
+            log.info("Kobo: imported store metadata '%s' as local book %s (no file)",
+                     self.title, self.book_id)
+            self.progress = 1
+            self._handleSuccess()
+        except Exception as exc:
+            log.error_or_exception("Kobo: store import failed for '{}': {}".format(
+                self.title, exc))
+            self._handleError(str(exc))
+        finally:
+            self.message = self.title
+            _release(self.entitlement_id)
+
+    @property
+    def name(self):
+        return "Import from Kobo Store"
+
+    @property
+    def is_cancellable(self):
+        return False
+
+
 def capture_store_sync_results(store_results, user):
     """Capture full store entitlements from a proxied sync response.
 
@@ -467,11 +571,13 @@ def _book_title_dir(title):
     return helper.get_valid_filename(title, chars=96)
 
 
-def create_local_book(local_db, metadata, entitlement_id, file_path, book_format):
-    """Create the Calibre records for one downloaded store book.
+def create_local_book(local_db, metadata, entitlement_id, file_path, book_format, headers=None):
+    """Create Calibre records for one captured Kobo store entitlement.
 
-    ``file_path`` is the temporary download. The bytes are moved without any
-    processing; only the destination name is chosen here.
+    If ``file_path`` is provided the bytes are moved into the library as a local
+    format. If it is ``None`` (metadata-only import), no book file is stored and
+    no ``db.Data`` row is created; the Kobo store remains the source of the
+    DRM'd file.
     """
     title = _normalize_text(metadata.get("Title"))
     if not title:
@@ -485,14 +591,23 @@ def create_local_book(local_db, metadata, entitlement_id, file_path, book_format
     author_dir = _book_title_dir(authors[0])
     path = _unique_path(session, os.path.join(author_dir, title_dir).replace("\\", "/"))
 
-    book = db.Books(title, "", " & ".join(helper.get_sorted_author(name) for name in authors),
-                    datetime.now(timezone.utc), _publication_date(metadata), "1",
-                    datetime.now(timezone.utc), path, None, [], [])
+    sort_title = helper.get_sorted_author(title) if hasattr(helper, 'get_sorted_author') else title
+    author_sort = " & ".join(helper.get_sorted_author(name) for name in authors)
+    # Keep sorts simple/stable; avoid relying on DB title_sort collation in worker.
+    pubdate = _publication_date(metadata)
+    book = db.Books(title, title, author_sort,
+                    datetime.now(timezone.utc), pubdate, "1",
+                    datetime.now(timezone.utc), path, 0, [], [], None)
     # Reuse the store's content id so Nickel can match DRM keys and reading
-    # state it already has for this purchase.
-    book.uuid = (_normalize_store_id(metadata.get("RevisionId"))
-                 or _normalize_store_id(metadata.get("Id"))
-                 or entitlement_id)
+    # state it already has for this purchase, but never collide with an
+    # existing unrelated local book UUID.
+    desired_uuid = (_normalize_store_id(metadata.get("RevisionId"))
+                    or _normalize_store_id(metadata.get("Id"))
+                    or entitlement_id)
+    if desired_uuid:
+        existing = session.query(db.Books.id).filter(db.Books.uuid == desired_uuid).first()
+        if not existing:
+            book.uuid = desired_uuid
     session.add(book)
     session.flush()
 
@@ -530,12 +645,17 @@ def create_local_book(local_db, metadata, entitlement_id, file_path, book_format
     book_dir = os.path.join(config.get_book_path(), path)
     os.makedirs(book_dir, exist_ok=True)
     data_name = os.path.basename(path)
-    destination = os.path.join(book_dir, "{}.{}".format(data_name, book_format.lower()))
-    os.replace(file_path, destination)
+    destination = None
+    stored_format = None
+    if file_path and book_format:
+        stored_format = _KOBO_SYNC_FORMATS.get(book_format.upper(), book_format.upper())
+        extension = _FORMAT_EXTENSIONS.get(book_format.upper(), stored_format.lower())
+        destination = os.path.join(book_dir, "{}.{}".format(data_name, extension))
+        os.replace(file_path, destination)
 
     try:
-        stored_format = _KOBO_SYNC_FORMATS.get(book_format.upper(), book_format.upper())
-        session.add(db.Data(book.id, stored_format, os.path.getsize(destination), data_name))
+        if destination and stored_format:
+            session.add(db.Data(book.id, stored_format, os.path.getsize(destination), data_name))
         identifier_values = [(entitlement_id, KOBO_IDENTIFIER_TYPE)]
         identifier_values.extend(_external_identifiers(metadata))
         seen_types = set()
@@ -546,11 +666,21 @@ def create_local_book(local_db, metadata, entitlement_id, file_path, book_format
             # Calibre stores at most one identifier per book and type.
             seen_types.add(identifier_type)
             session.add(db.Identifiers(value, identifier_type, book.id))
+        cover_path = os.path.join(book_dir, "cover.jpg")
+        if _download_cover(metadata, headers, cover_path):
+            book.has_cover = 1
         session.commit()
     except Exception:
         session.rollback()
         try:
-            os.unlink(destination)
+            if destination and os.path.exists(destination):
+                os.unlink(destination)
+        except OSError:
+            pass
+        try:
+            cover_path = os.path.join(book_dir, "cover.jpg")
+            if os.path.exists(cover_path):
+                os.unlink(cover_path)
         except OSError:
             pass
         raise
@@ -651,82 +781,3 @@ def download_store_book(url, headers, destination):
         raise
 
 
-class TaskKoboStoreImport(CalibreTask):
-    """Download and import one captured Kobo store entitlement."""
-
-    def __init__(self, title, metadata, entitlement_id, product_id, headers):
-        super(TaskKoboStoreImport, self).__init__("Import from Kobo Store")
-        self.title = title
-        self.metadata = metadata
-        self.entitlement_id = entitlement_id
-        self.product_id = product_id
-        self.headers = dict(headers or {})
-        self.book_id = None
-
-    def run(self, worker_thread):
-        from cps import app
-
-        temp_fd = None
-        temp_path = None
-        try:
-            download = _select_download_url(self.metadata)
-            if not download:
-                download = fetch_store_download(self.product_id, self.headers)
-            if not download:
-                self._handleError("No usable Kobo store download URL")
-                return
-
-            if not config.get_book_path():
-                self._handleError("Calibre library path is not configured")
-                return
-            os.makedirs(config.get_book_path(), exist_ok=True)
-            temp_fd, temp_path = tempfile.mkstemp(
-                prefix=".kobo-import-", suffix="." + download["extension"],
-                dir=config.get_book_path())
-            os.close(temp_fd)
-            temp_fd = None
-
-            download_store_book(download["url"], self.headers, temp_path)
-
-            with app.app_context():
-                local_db = db.CalibreDB(app)
-                local_db.create_functions(config)
-                if _mapped_store_ids([self.entitlement_id], local_db):
-                    log.info("Kobo: store book '%s' was imported by another request", self.title)
-                    self._handleSuccess()
-                    return
-                book, destination = create_local_book(
-                    local_db, self.metadata, self.entitlement_id,
-                    temp_path, download["format"])
-                temp_path = None
-                self.book_id = book.id
-            log.info("Kobo: imported store book '%s' as local book %s",
-                     self.title, self.book_id)
-            self._handleSuccess()
-        except Exception as exc:
-            log.error_or_exception(
-                "Kobo store import failed for '{}': {}".format(self.title, exc))
-            self._handleError(str(exc))
-        finally:
-            if temp_fd is not None:
-                try:
-                    os.close(temp_fd)
-                except OSError:
-                    pass
-            if temp_path and os.path.exists(temp_path):
-                try:
-                    os.unlink(temp_path)
-                except OSError:
-                    pass
-            _release(self.entitlement_id)
-
-    @property
-    def name(self):
-        return "Import from Kobo Store"
-
-    def __str__(self):
-        return "Kobo Store: {}".format(self.title)
-
-    @property
-    def is_cancellable(self):
-        return False

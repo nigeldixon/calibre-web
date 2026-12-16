@@ -551,23 +551,18 @@ def test_schedule_releases_claim_when_worker_add_fails(monkeypatch):
     assert "store-guid" not in kobo_store_import._in_flight
 
 
-def test_task_imports_downloaded_book_and_skips_duplicates(monkeypatch, local_db, tmp_path):
+def test_task_imports_metadata_only_and_skips_duplicates(monkeypatch, local_db, tmp_path):
     metadata = _store_item()["NewEntitlement"]["BookMetadata"]
     local_db.create_functions = lambda config=None: None
     downloads = []
 
-    def fake_download(url, headers, destination):
-        with open(destination, "wb") as target:
-            target.write(b"PK\x03\x04book-bytes")
-        downloads.append(url)
+    def fail_download(*args, **kwargs):
+        downloads.append(args)
+        raise AssertionError("store book files must not be downloaded")
 
     monkeypatch.setattr(kobo_store_import.db, "CalibreDB", lambda _app: local_db)
     monkeypatch.setattr(kobo_store_import.config, "get_book_path", lambda: str(tmp_path))
-    monkeypatch.setattr(kobo_store_import, "download_store_book", fake_download)
-    monkeypatch.setattr(kobo_store_import, "_select_download_url", lambda _metadata: {
-        "format": "KEPUB", "extension": "kepub",
-        "url": "https://storeapi.kobo.com/v1/library/download/store-guid", "drm": None,
-    })
+    monkeypatch.setattr(kobo_store_import, "download_store_book", fail_download)
 
     first = kobo_store_import.TaskKoboStoreImport(
         "A Store Book", metadata, "Store-GUID", "Store-GUID", {})
@@ -585,8 +580,9 @@ def test_task_imports_downloaded_book_and_skips_duplicates(monkeypatch, local_db
 
     assert second.stat == 3
     assert second.book_id is None
-    assert len(downloads) == 2
+    assert downloads == []
     assert local_db.session.query(db.Books).count() == 1
+    assert local_db.session.query(db.Data).count() == 0
 
 
 def test_create_local_book_requires_a_title_and_falls_back_to_unknown_author(local_db, tmp_path):

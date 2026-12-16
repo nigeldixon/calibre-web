@@ -705,6 +705,47 @@ def _local_kobo_identifier_values():
     return values
 
 
+def _mapped_local_books_by_store_id():
+    """Local books mapped to Kobo store IDs, keyed by normalized store ID.
+
+    Only books visible/syncable for the current user are included. Unlike
+    ``_local_kobo_identifier_values`` this does not require a local KOBO file,
+    so metadata-only mapped records can still customize the store entitlement.
+    """
+    try:
+        query = (calibre_db.session.query(db.Identifiers.val, db.Books)
+                 .join(db.Books, db.Identifiers.book == db.Books.id))
+        common_filters = getattr(calibre_db, "common_filters", None)
+        if callable(common_filters):
+            query = query.filter(common_filters(allow_show_archived=True))
+        query = query.filter(func.lower(db.Identifiers.type) == KOBO_IDENTIFIER_TYPE)
+        if getattr(current_user, "kobo_only_shelves_sync", False):
+            query = (query.join(ub.BookShelf, db.Books.id == ub.BookShelf.book_id)
+                          .join(ub.Shelf)
+                          .filter(ub.Shelf.user_id == current_user.id)
+                          .filter(ub.Shelf.kobo_sync))
+        rows = query.all()
+    except Exception as exc:
+        log.error_or_exception("Failed to read mapped local Kobo books: {}".format(exc))
+        return {}
+
+    mapped = {}
+    for row in rows:
+        # SQLAlchemy Row is tuple-like but not a tuple subclass. Index first and
+        # only fall back to the whole object for tests/mocks returning scalars.
+        try:
+            store_id = row[0]
+            book = row[1] if len(row) > 1 else None
+        except (TypeError, KeyError, IndexError):
+            store_id, book = row, None
+        key = _normalize_kobo_id(store_id)
+        if key and book is not None:
+            mapped.setdefault(key, []).append(book)
+    # Backward-compatible single-book shape for callers/tests expecting one book.
+    return {k: (v[0] if len(v) == 1 else v) for k, v in mapped.items()}
+
+
+
 def _add_store_id(ids, value):
     value = _normalize_kobo_id(value)
     if value:
@@ -776,24 +817,180 @@ def _store_item_title(item):
     return "?"
 
 
-def _filter_duplicate_store_results(store_results, local_ids):
-    """Drop store books that are already mapped to a local library book.
+def _book_has_kobo_format(book):
+    return any(getattr(data, "format", None) in KOBO_FORMATS for data in (getattr(book, "data", None) or []))
 
-    The local copy wins, so the store entitlement is not forwarded to the
-    device and the same book does not appear twice.
+
+def _store_cover_url(item):
+    if not isinstance(item, dict):
+        return None
+    for wrapper in _STORE_BOOK_WRAPPER_KEYS:
+        payload = item.get(wrapper)
+        if not isinstance(payload, dict):
+            continue
+        metadata = payload.get("BookMetadata")
+        if not isinstance(metadata, dict):
+            continue
+        images = metadata.get("Images")
+        if isinstance(images, list):
+            for image in images:
+                if not isinstance(image, dict):
+                    continue
+                url = image.get("ImageUrl") or image.get("Url")
+                if isinstance(url, str) and url.strip():
+                    return url.strip()
+        image_id = metadata.get("CoverImageId") or metadata.get("ImageId")
+        if isinstance(image_id, str) and image_id.strip():
+            image_id = image_id.strip()
+            return "https://cdn.kobo.com/book-images/{}/{}/{}/false/image.jpg".format(
+                image_id, 1650, 2200)
+    return None
+
+
+def _ensure_local_cover_from_store(book, item):
+    """Local covers win; if missing, refetch from the store during sync."""
+    if not book or getattr(book, "has_cover", False):
+        return False
+    if getattr(config, "config_use_google_drive", False):
+        return False
+    url = _store_cover_url(item)
+    if not url:
+        return False
+    try:
+        book_dir = os.path.join(config.get_book_path(), book.path)
+        os.makedirs(book_dir, exist_ok=True)
+        cover_path = os.path.join(book_dir, "cover.jpg")
+        response = requests.get(url, timeout=(5, 20), allow_redirects=True)
+        if response.status_code != 200 or not response.content:
+            return False
+        content_type = (response.headers.get("content-type") or "").lower()
+        if content_type and not content_type.startswith("image/"):
+            return False
+        with open(cover_path, "wb") as cover_file:
+            cover_file.write(response.content)
+        book.has_cover = 1
+        calibre_db.session.merge(book)
+        calibre_db.session.commit()
+        return True
+    except Exception as exc:
+        try:
+            calibre_db.session.rollback()
+        except Exception:
+            pass
+        log.debug("Kobo: could not refetch cover for '%s': %s", getattr(book, "title", "?"), exc)
+        return False
+
+
+def _merge_local_metadata_into_store_item(item, local_book):
+    """Use local Calibre metadata but keep the store's download data.
+
+    Metadata-only mapped books are exposed as distinct local entitlements (local
+    UUID) so multiple local records can map to the same store purchase and still
+    appear separately on device. Store download URLs/price/access fields are
+    preserved so Kobo fulfills the actual file.
     """
-    if not local_ids or not isinstance(store_results, (list, tuple)):
+    if not isinstance(item, dict):
+        return item
+    for wrapper in ("NewEntitlement", "ChangedEntitlement"):
+        payload = item.get(wrapper)
+        if not isinstance(payload, dict):
+            continue
+        store_metadata = payload.get("BookMetadata")
+        if not isinstance(store_metadata, dict):
+            continue
+        local_metadata = get_metadata(local_book)
+        local_uuid = str(getattr(local_book, "uuid", "") or "")
+        store_entitlement_id = store_metadata.get("EntitlementId") or (payload.get("BookEntitlement") or {}).get("Id")
+        merged = dict(store_metadata)
+        # Preserve store download/auth fields; local display metadata wins.
+        for key, value in local_metadata.items():
+            if key in ("DownloadUrls", "CurrentDisplayPrice", "CurrentLoveDisplayPrice",
+                       "IsEligibleForKoboLove", "IsInternetArchive", "IsPreOrder", "IsSocialEnabled"):
+                continue
+            merged[key] = value
+        # Keep local cover identity when we have/will have a local cover.
+        if getattr(local_book, "has_cover", False):
+            merged["CoverImageId"] = get_cover_image_id(local_book)
+        if local_uuid:
+            merged["EntitlementId"] = local_uuid
+            merged["RevisionId"] = local_uuid
+            merged["CrossRevisionId"] = local_uuid
+            merged["WorkId"] = local_uuid
+            ext = list(merged.get("ExternalIds") or [])
+            for sid in (store_entitlement_id, store_metadata.get("RevisionId"),
+                        store_metadata.get("CrossRevisionId"), store_metadata.get("WorkId")):
+                sid = _normalize_kobo_id(sid)
+                if sid and sid not in ext:
+                    ext.append(sid)
+            merged["ExternalIds"] = ext
+        payload["BookMetadata"] = merged
+        entitlement = payload.get("BookEntitlement")
+        if isinstance(entitlement, dict):
+            if local_uuid:
+                entitlement["Id"] = local_uuid
+                entitlement["RevisionId"] = local_uuid
+                entitlement["CrossRevisionId"] = local_uuid
+            # A fresh activation makes Nickel treat this as a newly activated
+            # entitlement and fetch the store file again.
+            now = current_time()
+            entitlement["ActivePeriod"] = {"From": now}
+            entitlement["LastModified"] = now
+            entitlement["Accessibility"] = "Full"
+            entitlement["IsRemoved"] = False
+        # Don't carry over store reading progress into a distinct local entitlement.
+        if local_uuid:
+            reading_state = payload.get("ReadingState")
+            if isinstance(reading_state, dict):
+                reading_state["EntitlementId"] = local_uuid
+                reading_state.pop("StatusInfo", None)
+                reading_state.pop("Statistics", None)
+                reading_state.pop("CurrentBookmark", None)
+                reading_state.pop("PriorityTimestamp", None)
+        return item
+    return item
+
+
+def _filter_duplicate_store_results(store_results, local_books_by_id):
+    """Suppress mapped store items, or merge local metadata when no local file exists.
+
+    ``local_books_by_id`` may be a dict of normalized store ID -> local db.Books
+    (new behavior) or a set of normalized store IDs (legacy behavior: suppress).
+    """
+    if not local_books_by_id or not isinstance(store_results, (list, tuple)):
         return store_results
 
+    is_mapping = isinstance(local_books_by_id, dict)
     filtered = []
     for item in store_results:
-        duplicate_ids = _store_book_ids(item) & local_ids
-        if not duplicate_ids:
+        store_ids = _store_book_ids(item)
+        matched_key = next((store_id for store_id in store_ids if store_id in local_books_by_id), None)
+        if not matched_key:
             filtered.append(item)
             continue
-        log.debug(
-            "Kobo: not forwarding store book '%s'; it is already in the local library",
-            _store_item_title(item))
+
+        if not is_mapping:
+            log.debug(
+                "Kobo: not forwarding store book '%s'; it is already in the local library",
+                _store_item_title(item))
+            continue
+
+        local_books = local_books_by_id[matched_key]
+        if not isinstance(local_books, (list, tuple)):
+            local_books = [local_books]
+        for local_book in local_books:
+            if _book_has_kobo_format(local_book):
+                log.debug(
+                    "Kobo: not forwarding store book '%s'; local copy with file is available",
+                    _store_item_title(item))
+                continue
+
+            # Local metadata wins, but Kobo supplies the actual file.
+            _ensure_local_cover_from_store(local_book, item)
+            merged_item = deepcopy(item)
+            filtered.append(_merge_local_metadata_into_store_item(merged_item, local_book))
+            log.debug(
+                "Kobo: merged local metadata into store book '%s' as local '%s' (no local file; using Kobo download)",
+                _store_item_title(item), getattr(local_book, 'uuid', '?'))
     return filtered
 
 
@@ -804,10 +1001,39 @@ def generate_sync_response(sync_token, sync_results, set_cont=False):
         try:
             store_response = make_request_to_kobo_store(sync_token)
 
-            store_sync_results = store_response.json()
-            store_sync_results = _filter_duplicate_store_results(
-                store_sync_results, _local_kobo_identifier_values())
-            kobo_store_import.capture_store_sync_results(store_sync_results, current_user)
+            try:
+                store_sync_results = store_response.json()
+            except ValueError:
+                log.warning("Kobo: store sync returned non-JSON (status %s): %s",
+                            getattr(store_response, "status_code", "?"),
+                            str(getattr(store_response, "text", ""))[:300])
+                store_sync_results = []
+            if not isinstance(store_sync_results, (list, tuple)):
+                log.warning("Kobo: unexpected store sync response (status %s): %s",
+                            getattr(store_response, "status_code", "?"), str(store_sync_results)[:500])
+                store_sync_results = []
+            local_books_by_store_id = _mapped_local_books_by_store_id()
+            log.info("Kobo: store sync returned %s items; %s mapped local books",
+                     len(store_sync_results), len(local_books_by_store_id))
+            if local_books_by_store_id:
+                all_mapped_ids = set(local_books_by_store_id.keys())
+                # Only import candidates that are not already mapped to a local book.
+                metadata_only_results = _filter_duplicate_store_results(store_sync_results, all_mapped_ids)
+                kobo_store_import.capture_store_sync_results(metadata_only_results, current_user)
+                store_sync_results = _filter_duplicate_store_results(store_sync_results, local_books_by_store_id)
+                # Nickel only auto-downloads the first five NewEntitlement
+                # entries, so offer mapped store books before unrelated ones.
+                mapped_keys = set(local_books_by_store_id)
+                mapped_first = [item for item in store_sync_results
+                                if _store_book_ids(item) & mapped_keys]
+                other_items = [item for item in store_sync_results
+                               if not (_store_book_ids(item) & mapped_keys)]
+                store_sync_results = mapped_first + other_items
+            else:
+                # Legacy fallback (and for partially-mocked test contexts).
+                local_ids = _local_kobo_identifier_values()
+                store_sync_results = _filter_duplicate_store_results(store_sync_results, local_ids)
+                kobo_store_import.capture_store_sync_results(store_sync_results, current_user)
             sync_results += store_sync_results
             sync_token.merge_from_store_response(store_response)
             extra_headers["x-kobo-sync"] = store_response.headers.get("x-kobo-sync")
@@ -825,6 +1051,53 @@ def generate_sync_response(sync_token, sync_results, set_cont=False):
     return _build_kobo_proxy_response(json.dumps(sync_results), 200, extra_headers)
 
 
+def _store_metadata_url(book_uuid):
+    return KOBO_STOREAPI_URL + "/v1/library/" + book_uuid + "/metadata"
+
+
+def _fetch_store_book_metadata(store_book_uuid):
+    outgoing_headers = Headers(request.headers)
+    outgoing_headers.remove("Host")
+    outgoing_headers.pop("Content-Length", None)
+    try:
+        store_response = requests.get(
+            _store_metadata_url(store_book_uuid),
+            headers=outgoing_headers,
+            data=request.get_data(),
+            allow_redirects=False,
+            timeout=(2, 10),
+        )
+    except Exception as exc:
+        log.debug("Kobo: store metadata fetch failed for %s: %s", store_book_uuid, exc)
+        return None
+    if store_response.status_code != 200:
+        return None
+    try:
+        payload = store_response.json()
+    except ValueError:
+        return None
+    if isinstance(payload, list):
+        for item in payload:
+            if isinstance(item, dict):
+                return item
+        return None
+    if isinstance(payload, dict):
+        return payload
+    return None
+
+
+def _mapped_store_id_for_book(book):
+    try:
+        for identifier in getattr(book, "identifiers", []) or []:
+            if str(getattr(identifier, "type", "")).lower() == KOBO_IDENTIFIER_TYPE:
+                value = _normalize_kobo_id(getattr(identifier, "val", ""))
+                if value:
+                    return value
+    except Exception:
+        pass
+    return None
+
+
 @kobo.route("/v1/library/<book_uuid>/metadata")
 @requires_kobo_auth
 @download_required
@@ -834,6 +1107,31 @@ def HandleMetadataRequest(book_uuid):
     log.info("Kobo library metadata request received for book %s" % book_uuid)
     book = calibre_db.get_book_by_uuid(book_uuid)
     if not book or not book.data:
+        if book and not book.data and config.config_kobo_proxy:
+            store_id = _mapped_store_id_for_book(book)
+            if store_id:
+                store_metadata = _fetch_store_book_metadata(store_id)
+                if isinstance(store_metadata, dict):
+                    # Local metadata wins, but keep store download/auth fields.
+                    local_metadata = get_metadata(book)
+                    local_uuid = str(getattr(book, "uuid", "") or "")
+                    merged = dict(store_metadata)
+                    for key, value in local_metadata.items():
+                        if key in ("DownloadUrls", "CurrentDisplayPrice", "CurrentLoveDisplayPrice",
+                                   "IsEligibleForKoboLove", "IsInternetArchive", "IsPreOrder", "IsSocialEnabled"):
+                            continue
+                        merged[key] = value
+                    if getattr(book, "has_cover", False):
+                        merged["CoverImageId"] = get_cover_image_id(book)
+                    if local_uuid:
+                        merged["EntitlementId"] = local_uuid
+                        merged["RevisionId"] = local_uuid
+                        merged["CrossRevisionId"] = local_uuid
+                        merged["WorkId"] = local_uuid
+                    response = make_response(json.dumps([merged], ensure_ascii=False))
+                    response.headers["Content-Type"] = "application/json; charset=utf-8"
+                    log.info("Kobo: served merged local/store metadata for mapped book %s (store %s)", book_uuid, store_id)
+                    return response
         log.info("Book %s not found in database", book_uuid)
         return redirect_or_proxy_request()
 
@@ -1675,6 +1973,37 @@ def _preview_update_entitlement(entitlement):
 
 def current_time():
     return strftime("%Y-%m-%dT%H:%M:%SZ", gmtime())
+
+
+def _stale_entitlement_removal(uuid):
+    """Build a one-shot ChangedEntitlement that clears a stale device copy."""
+    now = current_time()
+    return {
+        "ChangedEntitlement": {
+            "BookEntitlement": {
+                "Accessibility": "Full",
+                "ActivePeriod": {"From": now},
+                "Created": now,
+                "CrossRevisionId": uuid,
+                "Id": uuid,
+                "IsRemoved": True,
+                "IsHiddenFromArchive": False,
+                "IsLocked": False,
+                "LastModified": now,
+                "OriginCategory": "Imported",
+                "RevisionId": uuid,
+                "Status": "Deleted",
+                "Type": "ebook",
+            },
+            "BookMetadata": {
+                "CrossRevisionId": uuid,
+                "EntitlementId": uuid,
+                "RevisionId": uuid,
+                "Title": uuid,
+                "WorkId": uuid,
+            },
+        }
+    }
 
 
 def get_description(book):
