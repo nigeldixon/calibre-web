@@ -1975,36 +1975,6 @@ def current_time():
     return strftime("%Y-%m-%dT%H:%M:%SZ", gmtime())
 
 
-def _stale_entitlement_removal(uuid):
-    """Build a one-shot ChangedEntitlement that clears a stale device copy."""
-    now = current_time()
-    return {
-        "ChangedEntitlement": {
-            "BookEntitlement": {
-                "Accessibility": "Full",
-                "ActivePeriod": {"From": now},
-                "Created": now,
-                "CrossRevisionId": uuid,
-                "Id": uuid,
-                "IsRemoved": True,
-                "IsHiddenFromArchive": False,
-                "IsLocked": False,
-                "LastModified": now,
-                "OriginCategory": "Imported",
-                "RevisionId": uuid,
-                "Status": "Deleted",
-                "Type": "ebook",
-            },
-            "BookMetadata": {
-                "CrossRevisionId": uuid,
-                "EntitlementId": uuid,
-                "RevisionId": uuid,
-                "Title": uuid,
-                "WorkId": uuid,
-            },
-        }
-    }
-
 
 def get_description(book):
     if not book.comments:
