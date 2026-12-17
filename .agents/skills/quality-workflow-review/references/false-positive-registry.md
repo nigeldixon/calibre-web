@@ -35,3 +35,7 @@ Covered by the first entry. The panels say the report is unavailable; the fixed 
 ## Non-standard pytest summary phrasings
 
 The four shipped pytest suites produce standard `-q` summaries. Do not flag `outcome_from_output()` for phrasings those suites cannot emit unless a new suite changes that assumption.
+
+## Patch coverage line/branch totals disagree
+
+`test_coverage_comment.py` now reports line and branch patch coverage separately. A lower branch percentage than line percentage is expected when added lines are executed but not all branch outcomes are taken. Do not flag this as an inconsistency unless the reported counts are mathematically impossible for the same diff/XML.
