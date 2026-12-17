@@ -560,12 +560,18 @@ def capture_store_sync_results(store_results, user):
         candidate_ids = _store_id_keys(candidate.get("store_ids") or [candidate.get("entitlement_id")])
         if candidate_ids & mapped:
             log.debug("Kobo: store book '%s' is already in the library", candidate["title"])
+            # Propagate all IDs so transitively-linked candidates in this batch
+            # are also recognized as already mapped.
+            mapped.update(candidate_ids)
             continue
         try:
             if schedule_store_import(candidate, user, headers):
                 queued.append(candidate["entitlement_id"])
                 # Prevent duplicate queueing when later candidates represent the
                 # same purchase but use a different primary ID.
+                mapped.update(candidate_ids)
+            else:
+                # Already in flight; mark IDs as seen for the rest of this batch.
                 mapped.update(candidate_ids)
         except Exception as exc:
             # A broken task queue must not fail the device's sync request.

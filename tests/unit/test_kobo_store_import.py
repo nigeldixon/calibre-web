@@ -232,6 +232,41 @@ def test_extract_store_candidates_dedupes_overlapping_store_ids():
     assert "third-id" in candidates[0]["store_ids"]
 
 
+def test_capture_dedupes_split_overlapping_candidates_when_one_id_already_mapped(monkeypatch, app):
+    """Transitive overlap can create split candidates; a mapped ID on one must suppress the other."""
+    item1 = _store_item()  # Store-GUID / Store-GUID
+    item2 = _store_item()
+    item2["NewEntitlement"]["BookMetadata"]["EntitlementId"] = "id3"
+    item2["NewEntitlement"]["BookMetadata"]["RevisionId"] = "id4"
+    item2["NewEntitlement"]["BookEntitlement"]["Id"] = "id3"
+    item2["NewEntitlement"]["BookEntitlement"]["RevisionId"] = "id4"
+    bridge = _store_item()
+    bridge["NewEntitlement"]["BookMetadata"]["EntitlementId"] = "Store-GUID"
+    bridge["NewEntitlement"]["BookMetadata"]["RevisionId"] = "id3"
+    bridge["NewEntitlement"]["BookEntitlement"]["Id"] = "Store-GUID"
+    bridge["NewEntitlement"]["BookEntitlement"]["RevisionId"] = "id3"
+
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_store_import", True, raising=False)
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_proxy", True, raising=False)
+    # Only one side of the split candidate set is already mapped in DB.
+    monkeypatch.setattr(kobo_store_import, "_mapped_store_ids", lambda ids: {"store-guid"})
+    monkeypatch.setattr(kobo_store_import, "has_request_context", lambda: True)
+    monkeypatch.setattr(kobo_store_import, "_safe_request_headers", lambda: {"authorization": "Bearer token"})
+
+    queued = []
+    monkeypatch.setattr(kobo_store_import.WorkerThread, "add",
+                        lambda user, task, hidden=False: queued.append(task.entitlement_id))
+    kobo_store_import._in_flight.clear()
+
+    with app.test_request_context("/kobo/any"):
+        result = kobo_store_import.capture_store_sync_results(
+            [item1, item2, bridge], SimpleNamespace(role_upload=lambda: True, name="reader"))
+
+    assert result == []
+    assert queued == []
+    assert kobo_store_import._in_flight == set()
+
+
 def test_capture_dedupes_same_store_book_with_different_primary_ids(monkeypatch, app):
     """Same purchase represented by different primary IDs in one sync payload should only queue once."""
     first = _store_item()
