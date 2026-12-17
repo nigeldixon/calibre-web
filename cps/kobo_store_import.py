@@ -371,10 +371,10 @@ def extract_store_import_candidates(store_results):
             candidate = _candidate_from_payload(item.get(wrapper_key))
             if not candidate:
                 continue
-            key = candidate["entitlement_id"].lower()
-            if key in seen:
+            keys = _store_id_keys(candidate.get("store_ids") or [candidate.get("entitlement_id")])
+            if keys & seen:
                 continue
-            seen.add(key)
+            seen.update(keys)
             candidates.append(candidate)
     return candidates
 
@@ -415,33 +415,46 @@ def _user_can_import(user):
     return bool(role_upload()) if callable(role_upload) else False
 
 
-def _claim(entitlement_id):
-    key = entitlement_id.lower()
-    with _in_flight_lock:
-        if key in _in_flight:
-            return False
-        _in_flight.add(key)
-        return True
+def _store_id_keys(store_ids):
+    if isinstance(store_ids, str):
+        store_ids = [store_ids]
+    return {store_id.lower() for store_id in (store_ids or []) if isinstance(store_id, str) and store_id}
 
 
-def _release(entitlement_id):
+def _claim(store_ids):
+    keys = _store_id_keys(store_ids)
+    if not keys:
+        return None
     with _in_flight_lock:
-        _in_flight.discard(entitlement_id.lower())
+        if keys & _in_flight:
+            return None
+        _in_flight.update(keys)
+        return keys
+
+
+def _release(store_ids):
+    keys = _store_id_keys(store_ids)
+    if not keys:
+        return
+    with _in_flight_lock:
+        for key in keys:
+            _in_flight.discard(key)
 
 
 def schedule_store_import(candidate, user, headers):
     """Queue one captured store entitlement for background import."""
-    if not _claim(candidate["entitlement_id"]):
+    claimed = _claim(candidate.get("store_ids") or [candidate.get("entitlement_id")])
+    if not claimed:
         log.debug("Kobo: store import already running for %s", candidate["entitlement_id"])
         return False
 
     task = TaskKoboStoreImport(candidate["title"], candidate["metadata"],
                                candidate["entitlement_id"], candidate.get("product_id"),
-                               headers)
+                               headers, claimed)
     try:
         WorkerThread.add(getattr(user, "name", "System"), task)
     except Exception:
-        _release(candidate["entitlement_id"])
+        _release(claimed)
         raise
     log.info("Kobo: queued store import for '%s' (%s)",
              candidate["title"], candidate["entitlement_id"])
@@ -457,13 +470,14 @@ class TaskKoboStoreImport(CalibreTask):
     own download URLs/IDs are kept so Kobo supplies the actual file.
     """
 
-    def __init__(self, title, metadata, entitlement_id, product_id, headers):
+    def __init__(self, title, metadata, entitlement_id, product_id, headers, claimed_ids=None):
         super(TaskKoboStoreImport, self).__init__("Import from Kobo Store")
         self.title = title
         self.metadata = metadata
         self.entitlement_id = entitlement_id
         self.product_id = product_id
         self.headers = dict(headers or {})
+        self.claimed_ids = set(claimed_ids or [entitlement_id])
         self.book_id = None
 
     def run(self, worker_thread):
@@ -477,7 +491,7 @@ class TaskKoboStoreImport(CalibreTask):
             with app.app_context():
                 local_db = db.CalibreDB(app)
                 local_db.create_functions(config)
-                if _mapped_store_ids([self.entitlement_id], local_db):
+                if _mapped_store_ids(self.claimed_ids or [self.entitlement_id], local_db):
                     log.info("Kobo: store book '%s' was imported by another request", self.title)
                     self._handleSuccess()
                     return
@@ -495,7 +509,7 @@ class TaskKoboStoreImport(CalibreTask):
             self._handleError(str(exc))
         finally:
             self.message = self.title
-            _release(self.entitlement_id)
+            _release(self.claimed_ids or [self.entitlement_id])
 
     @property
     def name(self):
@@ -528,16 +542,20 @@ def capture_store_sync_results(store_results, user):
         return []
 
     mapped = _mapped_store_ids(
-        store_id for candidate in candidates for store_id in candidate["store_ids"])
+        [store_id for candidate in candidates for store_id in candidate["store_ids"]])
     headers = _safe_request_headers()
     queued = []
     for candidate in candidates:
-        if any(store_id.lower() in mapped for store_id in candidate["store_ids"]):
+        candidate_ids = _store_id_keys(candidate.get("store_ids") or [candidate.get("entitlement_id")])
+        if candidate_ids & mapped:
             log.debug("Kobo: store book '%s' is already in the library", candidate["title"])
             continue
         try:
             if schedule_store_import(candidate, user, headers):
                 queued.append(candidate["entitlement_id"])
+                # Prevent duplicate queueing when later candidates represent the
+                # same purchase but use a different primary ID.
+                mapped.update(candidate_ids)
         except Exception as exc:
             # A broken task queue must not fail the device's sync request.
             log.error_or_exception(

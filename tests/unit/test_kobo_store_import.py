@@ -213,6 +213,52 @@ def test_capture_queues_full_entitlement_once(monkeypatch, app):
     kobo_store_import._release("Store-GUID")
 
 
+def test_extract_store_candidates_dedupes_overlapping_store_ids():
+    first = _store_item()
+    second = _store_item()
+    second["NewEntitlement"]["BookMetadata"]["EntitlementId"] = "other-id"
+    second["NewEntitlement"]["BookEntitlement"]["Id"] = "other-id"
+    second["NewEntitlement"]["BookEntitlement"]["RevisionId"] = "Store-GUID"  # overlaps existing mapped ID
+
+    candidates = kobo_store_import.extract_store_import_candidates([first, second])
+
+    assert [c["entitlement_id"] for c in candidates] == ["Store-GUID"]
+
+
+def test_capture_dedupes_same_store_book_with_different_primary_ids(monkeypatch, app):
+    """Same purchase represented by different primary IDs in one sync payload should only queue once."""
+    first = _store_item()
+    second = _store_item()
+    second["NewEntitlement"]["BookMetadata"]["EntitlementId"] = "other-id"
+    second["NewEntitlement"]["BookEntitlement"]["Id"] = "other-id"
+    second["NewEntitlement"]["BookEntitlement"]["RevisionId"] = "Store-GUID"  # overlaps existing mapped ID
+
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_store_import", True, raising=False)
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo_store_import, "_mapped_store_ids", lambda ids: set())
+    monkeypatch.setattr(kobo_store_import, "has_request_context", lambda: True)
+    monkeypatch.setattr(kobo_store_import, "_safe_request_headers", lambda: {"authorization": "Bearer token"})
+
+    queued = []
+
+    def fake_add(user, task, hidden=False):
+        queued.append((task.entitlement_id, set(task.claimed_ids)))
+
+    monkeypatch.setattr(kobo_store_import.WorkerThread, "add", fake_add)
+    kobo_store_import._in_flight.clear()
+
+    with app.test_request_context("/kobo/any"):
+        result = kobo_store_import.capture_store_sync_results(
+            [first, second], SimpleNamespace(role_upload=lambda: True, name="reader"))
+
+    # second candidate overlaps via shared RevisionId/Store-GUID and must not be queued again
+    # second candidate overlaps via shared RevisionId/Store-GUID and must not be queued again
+    assert result == ["Store-GUID"]
+    assert [q[0] for q in queued] == ["Store-GUID"]
+    assert "store-guid" in queued[0][1]
+    kobo_store_import._in_flight.clear()
+
+
 def test_capture_skips_books_already_mapped(monkeypatch, app):
     queued = []
     monkeypatch.setattr(kobo_store_import.config, "config_kobo_store_import", True, raising=False)
@@ -549,6 +595,8 @@ def test_schedule_releases_claim_when_worker_add_fails(monkeypatch):
         kobo_store_import.schedule_store_import(candidate, user, {})
 
     assert "store-guid" not in kobo_store_import._in_flight
+    # claimed IDs are all released on queue failure
+    assert kobo_store_import._in_flight == set()
 
 
 def test_task_imports_metadata_only_and_skips_duplicates(monkeypatch, local_db, tmp_path):
@@ -596,6 +644,55 @@ def test_create_local_book_requires_a_title_and_falls_back_to_unknown_author(loc
     book, _ = kobo_store_import.create_local_book(
         local_db, payload, "Store-GUID", str(temp_file), "KEPUB")
     assert [author.name for author in book.authors] == ["Unknown"]
+
+
+def test_task_releases_claimed_ids_on_failure(monkeypatch):
+    kobo_store_import._in_flight.update({"store-guid", "other-id"})
+    task = kobo_store_import.TaskKoboStoreImport(
+        "A Store Book", _store_item()["NewEntitlement"]["BookMetadata"],
+        "Store-GUID", "product-1", {}, claimed_ids={"Store-GUID", "other-id"})
+
+    monkeypatch.setattr(kobo_store_import.config, "get_book_path", lambda: "")
+    task.run(object())
+
+    assert "store-guid" not in kobo_store_import._in_flight
+    assert "other-id" not in kobo_store_import._in_flight
+
+
+def test_task_skips_when_secondary_claimed_id_already_mapped(local_db, monkeypatch, tmp_path):
+    """Worker should not create a duplicate if another ID for the same purchase was mapped."""
+    monkeypatch.setattr(kobo_store_import.config, "get_book_path", lambda: str(tmp_path))
+    local_db.create_functions = lambda config=None: None
+    # pre-create a book mapped by the secondary id
+    payload = _store_item()["NewEntitlement"]["BookMetadata"]
+    temp = tmp_path / "f"
+    temp.write_bytes(b"PKx")
+    kobo_store_import.create_local_book(local_db, payload, "Other-ID", str(temp), "KEPUB")
+
+    task = kobo_store_import.TaskKoboStoreImport(
+        "A Store Book", payload, "Store-GUID", "product-1", {}, claimed_ids={"Store-GUID", "Other-ID"})
+
+    class FakeCalibreDB:
+        def __init__(self, app):
+            self.session = local_db.session
+        def create_functions(self, config=None):
+            return None
+
+    from cps import kobo_store_import as ksi
+    monkeypatch.setattr(ksi.db, "CalibreDB", FakeCalibreDB)
+    monkeypatch.setattr(ksi, "create_local_book", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not create")))
+    # run with app context via monkeypatching app import inside run
+    import cps
+    class FakeApp:
+        def app_context(self):
+            from contextlib import nullcontext
+            return nullcontext()
+    monkeypatch.setattr(cps, "app", FakeApp(), raising=False)
+
+    kobo_store_import._in_flight.update({"store-guid", "other-id"})
+    task.run(object())
+    assert task.book_id is None
+    assert "store-guid" not in kobo_store_import._in_flight
 
 
 def test_task_releases_in_flight_marker_on_failure(monkeypatch):
