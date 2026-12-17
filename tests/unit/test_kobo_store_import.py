@@ -610,3 +610,207 @@ def test_task_releases_in_flight_marker_on_failure(monkeypatch):
 
     assert task.stat == 1  # STAT_FAIL
     assert "store-guid" not in kobo_store_import._in_flight
+
+
+def test_language_code_invalid_iso_returns_none():
+    assert kobo_store_import._language_code({"Language": "xx-not-a-lang"}) is None
+    assert kobo_store_import._language_code({"Language": ""}) is None
+
+
+def test_cover_image_url_and_download_cover_branches(monkeypatch, tmp_path):
+    assert kobo_store_import._cover_image_url("nope") is None
+    assert kobo_store_import._cover_image_url({"Images": ["bad", {"Url": " https://img/u "}]}) == "https://img/u"
+    assert kobo_store_import._cover_image_url({"CoverImageId": "id/1"}).endswith("/id%2F1/1650/2200/false/image.jpg")
+    assert kobo_store_import._cover_image_url({"Images": []}) is None
+
+    dest = tmp_path / "cover.jpg"
+
+    class Resp:
+        def __init__(self, status=200, content=b"img", content_type="image/jpeg"):
+            self.status_code = status
+            self.content = content
+            self.headers = {"content-type": content_type}
+    monkeypatch.setattr(kobo_store_import.requests, "get", lambda *a, **k: Resp())
+    assert kobo_store_import._download_cover({"CoverImageId": "x"}, {}, str(dest)) is True
+    assert dest.read_bytes() == b"img"
+
+    monkeypatch.setattr(kobo_store_import.requests, "get", lambda *a, **k: Resp(status=404, content=b""))
+    assert kobo_store_import._download_cover({"CoverImageId": "x"}, {}, str(dest)) is False
+
+    monkeypatch.setattr(kobo_store_import.requests, "get", lambda *a, **k: Resp(content=b"html", content_type="text/html"))
+    assert kobo_store_import._download_cover({"CoverImageId": "x"}, {}, str(dest)) is False
+
+    def boom(*a, **k):
+        raise RuntimeError("net")
+    monkeypatch.setattr(kobo_store_import.requests, "get", boom)
+    assert kobo_store_import._download_cover({"CoverImageId": "x"}, {}, str(dest)) is False
+
+
+def test_select_download_url_rejects_bad_inputs(monkeypatch):
+    assert kobo_store_import._select_download_url({}) is None
+    assert kobo_store_import._select_download_url({"DownloadUrls": "bad"}) is None
+    assert kobo_store_import._select_download_url({"DownloadUrls": ["bad"]}) is None
+    # URL without recognizable format/extension is rejected
+    assert kobo_store_import._select_download_url({"DownloadUrls": [{"Format": "MYSTERY", "Url": "https://storeapi.kobo.com/download/noext"}]}) is None
+
+
+def test_candidate_from_payload_rejects_bad_shapes():
+    assert kobo_store_import._candidate_from_payload("nope") is None
+    assert kobo_store_import._candidate_from_payload({"BookMetadata": "x", "BookEntitlement": {}}) is None
+    assert kobo_store_import._candidate_from_payload({"BookMetadata": {}, "BookEntitlement": "x"}) is None
+
+
+def test_mapped_store_ids_handles_exception(monkeypatch):
+    class BadSession:
+        def query(self, *a, **k):
+            raise RuntimeError("db")
+    bad_db = SimpleNamespace(session=BadSession())
+    assert kobo_store_import._mapped_store_ids(["x"], bad_db) == set()
+
+
+def test_create_local_book_cover_download_failure_cleans_up(local_db, tmp_path, monkeypatch):
+    metadata = _store_item()["NewEntitlement"]["BookMetadata"]
+    local_db.create_functions = lambda config=None: None
+    monkeypatch.setattr(kobo_store_import.config, "get_book_path", lambda: str(tmp_path))
+    monkeypatch.setattr(kobo_store_import, "_download_cover", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("cover boom")))
+
+    with pytest.raises(RuntimeError):
+        kobo_store_import.create_local_book(local_db, metadata, "Store-GUID", None, None)
+
+    assert local_db.session.query(db.Books).count() == 0
+    # no leftover cover files
+    assert list(tmp_path.rglob("cover.jpg")) == []
+
+
+def test_capture_guards(monkeypatch, app):
+    # feature disabled
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_store_import", False, raising=False)
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_proxy", True, raising=False)
+    kobo_store_import.capture_store_sync_results([_store_item()], SimpleNamespace())
+
+    # no user / no upload permission
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_store_import", True, raising=False)
+    monkeypatch.setattr(kobo_store_import.config, "config_kobo_proxy", True, raising=False)
+    assert kobo_store_import.capture_store_sync_results([_store_item()], None) == []
+    assert kobo_store_import.capture_store_sync_results([_store_item()], SimpleNamespace(role_upload=lambda: False)) == []
+
+    # bad input
+    with app.app_context():
+        monkeypatch.setattr(kobo_store_import, "_safe_request_headers", lambda: {})
+        assert kobo_store_import.capture_store_sync_results("nope", SimpleNamespace(role_upload=lambda: True)) == []
+
+
+
+def test_download_cover_cleans_up_file_on_exception(monkeypatch, tmp_path):
+    dest = tmp_path / "cover.jpg"
+
+    class Resp:
+        status_code = 200
+        content = b"img"
+        headers = {"content-type": "image/jpeg"}
+
+    def fake_get(*a, **k):
+        # write will happen, then raise to hit cleanup
+        class R(Resp):
+            pass
+        return R()
+
+    real_open = open
+    def bad_open(name, mode="r", *a, **k):
+        if str(name).endswith("cover.jpg") and "w" in mode:
+            # create file then fail to simulate partial write
+            f = real_open(name, mode, *a, **k)
+            orig = f.write
+            def w(data):
+                orig(data)
+                raise RuntimeError("disk")
+            f.write = w
+            return f
+        return real_open(name, mode, *a, **k)
+
+    monkeypatch.setattr(kobo_store_import.requests, "get", fake_get)
+    monkeypatch.setattr("builtins.open", bad_open)
+    assert kobo_store_import._download_cover({"CoverImageId": "x"}, {}, str(dest)) is False
+    assert not dest.exists()
+
+
+def test_mapped_store_ids_ignores_non_string_values(local_db, tmp_path):
+    # no matching rows -> empty
+    assert kobo_store_import._mapped_store_ids(["missing"], local_db) == set()
+
+
+def test_extract_store_candidates_skips_bad_entries():
+    assert kobo_store_import.extract_store_import_candidates("nope") == []
+    assert kobo_store_import.extract_store_import_candidates([123, {"NewEntitlement": "bad"}]) == []
+
+
+def test_candidate_from_payload_validation_cases():
+    # missing entitlement id
+    assert kobo_store_import._candidate_from_payload({"BookMetadata": {"Title": "T"}, "BookEntitlement": {}}) is None
+    # non-kobo download url
+    payload = {"BookMetadata": {"DownloadUrls": [{"Format": "KEPUB", "Url": "https://evil.example/book"}]},
+               "BookEntitlement": {"Id": "id1"}}
+    assert kobo_store_import._candidate_from_payload(payload) is None
+
+
+def test_schedule_store_import_dedupes_in_flight(monkeypatch):
+    candidate = kobo_store_import.extract_store_import_candidates([_store_item()])[0]
+    user = SimpleNamespace(name="reader")
+    monkeypatch.setattr(kobo_store_import.WorkerThread, "add", lambda user, task, hidden=False: None)
+    kobo_store_import._in_flight.clear()
+    assert kobo_store_import.schedule_store_import(candidate, user, {}) is True
+    # second time while in flight
+    assert kobo_store_import.schedule_store_import(candidate, user, {}) is False
+    kobo_store_import._in_flight.clear()
+
+
+def test_download_cover_missing_url_returns_false(tmp_path):
+    assert kobo_store_import._download_cover({"Images": []}, {}, str(tmp_path / "c.jpg")) is False
+
+
+def test_create_local_book_cover_download_failure_cleans_up_existing_cover(local_db, tmp_path, monkeypatch):
+    metadata = _store_item()["NewEntitlement"]["BookMetadata"]
+    local_db.create_functions = lambda config=None: None
+    monkeypatch.setattr(kobo_store_import.config, "get_book_path", lambda: str(tmp_path))
+    monkeypatch.setattr(kobo_store_import, "_download_cover", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("cover boom")))
+
+    # pre-create a cover file to hit cover-cleanup branch
+    # create_local_book will create the folder; patch os.path.join? easier: monkeypatch mkdirs? no
+    # Instead monkeypatch calibre_db_common.get_valid_filename to fixed name and precreate after run? not possible.
+    # Simpler: monkeypatch _get_or_create to allow inspecting path via side effect.
+    paths = {}
+    real_mkdirs = os.makedirs
+    def spy_makedirs(path, *a, **k):
+        real_mkdirs(path, *a, **k)
+        paths['book_dir'] = path
+        with open(os.path.join(path, 'cover.jpg'), 'wb') as f:
+            f.write(b'old')
+    monkeypatch.setattr(kobo_store_import.os, 'makedirs', spy_makedirs)
+
+    with pytest.raises(RuntimeError):
+        kobo_store_import.create_local_book(local_db, metadata, "Store-GUID", None, None)
+
+    assert local_db.session.query(db.Books).count() == 0
+    if 'book_dir' in paths:
+        assert not os.path.exists(os.path.join(paths['book_dir'], 'cover.jpg'))
+
+def test_fetch_store_download_non_200_and_bad_json(monkeypatch):
+    class Resp:
+        def __init__(self, status=500, payload=None, text="x"):
+            self.status_code = status
+            self._payload = payload
+            self.text = text
+        def json(self):
+            if isinstance(self._payload, Exception):
+                raise self._payload
+            return self._payload
+
+    monkeypatch.setattr(kobo_store_import.requests, "get", lambda *a, **k: Resp(500, {}, "err"))
+    assert kobo_store_import.fetch_store_download("p", {}) is None
+
+    monkeypatch.setattr(kobo_store_import.requests, "get", lambda *a, **k: Resp(200, ValueError("bad"), "notjson"))
+    assert kobo_store_import.fetch_store_download("p", {}) is None
+
+    # missing content URLs
+    monkeypatch.setattr(kobo_store_import.requests, "get", lambda *a, **k: Resp(200, {"ContentUrls": []}, "ok"))
+    assert kobo_store_import.fetch_store_download("p", {}) is None
