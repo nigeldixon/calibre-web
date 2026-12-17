@@ -232,6 +232,32 @@ def test_extract_store_candidates_dedupes_overlapping_store_ids():
     assert "third-id" in candidates[0]["store_ids"]
 
 
+def test_extract_store_candidates_merges_split_candidates_on_bridge_overlap():
+    first = _store_item()  # Store-GUID
+    first["NewEntitlement"]["BookMetadata"]["RevisionId"] = "id2"
+    first["NewEntitlement"]["BookEntitlement"]["RevisionId"] = "id2"
+
+    third = _store_item()
+    third["NewEntitlement"]["BookMetadata"]["EntitlementId"] = "id3"
+    third["NewEntitlement"]["BookEntitlement"]["Id"] = "id3"
+    third["NewEntitlement"]["BookMetadata"]["RevisionId"] = "id4"
+    third["NewEntitlement"]["BookEntitlement"]["RevisionId"] = "id4"
+
+    # Bridge overlaps first (Store-GUID/id2) and third (id3/id4), forcing collapse.
+    bridge = _store_item()
+    bridge["NewEntitlement"]["BookMetadata"]["EntitlementId"] = "id2"
+    bridge["NewEntitlement"]["BookEntitlement"]["Id"] = "id2"
+    bridge["NewEntitlement"]["BookMetadata"]["RevisionId"] = "id3"
+    bridge["NewEntitlement"]["BookEntitlement"]["RevisionId"] = "id3"
+
+    candidates = kobo_store_import.extract_store_import_candidates([first, third, bridge])
+
+    assert len(candidates) == 1
+    assert candidates[0]["entitlement_id"] == "Store-GUID"
+    ids = {i.lower() for i in candidates[0]["store_ids"]}
+    assert {"store-guid", "id2", "id3", "id4"}.issubset(ids)
+
+
 def test_capture_dedupes_split_overlapping_candidates_when_one_id_already_mapped(monkeypatch, app):
     """Transitive overlap can create split candidates; a mapped ID on one must suppress the other."""
     item1 = _store_item()  # Store-GUID / Store-GUID
