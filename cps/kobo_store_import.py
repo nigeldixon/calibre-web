@@ -373,6 +373,17 @@ def extract_store_import_candidates(store_results):
                 continue
             keys = _store_id_keys(candidate.get("store_ids") or [candidate.get("entitlement_id")])
             if keys & seen:
+                # Merge overlapping IDs so chained/transitive duplicates collapse to
+                # one candidate and DB/in-flight checks see the full ID set.
+                for existing in candidates:
+                    existing_ids = existing.get("store_ids") or [existing.get("entitlement_id")]
+                    if keys & _store_id_keys(existing_ids):
+                        merged = list(existing_ids)
+                        for sid in (candidate.get("store_ids") or [candidate.get("entitlement_id")]):
+                            if isinstance(sid, str) and sid and sid.lower() not in _store_id_keys(merged):
+                                merged.append(sid)
+                        existing["store_ids"] = merged
+                seen.update(keys)
                 continue
             seen.update(keys)
             candidates.append(candidate)

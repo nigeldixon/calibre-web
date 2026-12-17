@@ -220,9 +220,16 @@ def test_extract_store_candidates_dedupes_overlapping_store_ids():
     second["NewEntitlement"]["BookEntitlement"]["Id"] = "other-id"
     second["NewEntitlement"]["BookEntitlement"]["RevisionId"] = "Store-GUID"  # overlaps existing mapped ID
 
-    candidates = kobo_store_import.extract_store_import_candidates([first, second])
+    third = _store_item()
+    third["NewEntitlement"]["BookMetadata"]["EntitlementId"] = "third-id"
+    third["NewEntitlement"]["BookEntitlement"]["Id"] = "third-id"
+    third["NewEntitlement"]["BookEntitlement"]["RevisionId"] = "other-id"  # overlaps second only (transitive)
+
+    candidates = kobo_store_import.extract_store_import_candidates([first, second, third])
 
     assert [c["entitlement_id"] for c in candidates] == ["Store-GUID"]
+    # transitive ID is merged into the surviving candidate's ID set
+    assert "third-id" in candidates[0]["store_ids"]
 
 
 def test_capture_dedupes_same_store_book_with_different_primary_ids(monkeypatch, app):
