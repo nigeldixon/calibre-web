@@ -58,11 +58,24 @@ def live_server(tmp_path_factory):
     conn = sqlite3.connect(str(settings_db))
     try:
         cur = conn.cursor()
-        cur.execute(
-            "UPDATE settings SET config_calibre_dir=?, config_port=?, config_kobo_sync=1, "
-            "config_kobo_proxy=0, config_kobo_store_import=0 WHERE id=1",
-            (str(library_dir), port),
-        )
+        cols = {row[1] for row in cur.execute("PRAGMA table_info(settings)")}
+        # The tracked app.db may predate newer settings columns; add missing Kobo
+        # columns to the temp test DB so the form/save path can be exercised.
+        if "config_kobo_proxy" not in cols:
+            cur.execute("ALTER TABLE settings ADD COLUMN config_kobo_proxy INTEGER DEFAULT 0")
+            cols.add("config_kobo_proxy")
+        if "config_kobo_store_import" not in cols:
+            cur.execute("ALTER TABLE settings ADD COLUMN config_kobo_store_import INTEGER DEFAULT 0")
+            cols.add("config_kobo_store_import")
+        updates = ["config_calibre_dir=?", "config_port=?"]
+        params = [str(library_dir), port]
+        if "config_kobo_sync" in cols:
+            updates.append("config_kobo_sync=1")
+        if "config_kobo_proxy" in cols:
+            updates.append("config_kobo_proxy=0")
+        if "config_kobo_store_import" in cols:
+            updates.append("config_kobo_store_import=0")
+        cur.execute(f"UPDATE settings SET {', '.join(updates)} WHERE id=1", params)
         conn.commit()
     finally:
         conn.close()
