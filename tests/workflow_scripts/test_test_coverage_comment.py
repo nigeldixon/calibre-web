@@ -136,7 +136,7 @@ def test_coverage_by_file_ignores_malformed_and_empty_entries(load_quality_scrip
         encoding="utf-8",
     )
 
-    assert coverage_by_file(str(xml)) == {"cps/a.py": {11: 2}}
+    assert coverage_by_file(str(xml)) == {"cps/a.py": {11: {"hits": 2, "branches": None}}}
 
 
 def test_load_changed_files_accepts_wrapped_lists_and_ignores_bad_input(
@@ -501,9 +501,10 @@ def test_patch_coverage_report_uses_normalized_paths(tmp_path, run_quality_scrip
         "</details>",
     ]) in out
     assert "**Diff lines:** 3 &nbsp;|&nbsp; **Missing:** 2 &nbsp;|&nbsp; **Covered:** 1" in out
+    assert "_No branch coverage data for changed lines (line coverage only)._" in out
     assert "<details><summary>Patch coverage details</summary>" in out
-    assert "- `cps/a.py`: 1/2 covered; missing lines 12" in out
-    assert "- `cps/unknown.py`: 0/1 covered; missing lines 1" in out
+    assert "- `cps/a.py`: 1/2 lines covered; missing lines 12" in out
+    assert "- `cps/unknown.py`: 0/1 lines covered; missing lines 1" in out
     assert "removed.py" not in out
 
 
@@ -779,7 +780,8 @@ def test_unmeasured_python_file_is_counted_as_uncovered(
     out = proc.stdout
     assert proc.returncode == 0
     assert "**Diff lines:** 3 &nbsp;|&nbsp; **Missing:** 2 &nbsp;|&nbsp; **Covered:** 1" in out
-    assert "- `cps/new.py`: 0/2 covered; missing lines 1, 2" in out
+    assert "_No branch coverage data for changed lines (line coverage only)._" in out
+    assert "- `cps/new.py`: 0/2 lines covered; missing lines 1, 2" in out
     assert "README.md" not in out
     assert "brightgreen" not in out
 
@@ -816,7 +818,8 @@ def test_non_application_files_do_not_dilute_patch_coverage(tmp_path, run_qualit
     out = proc.stdout
     assert proc.returncode == 0
     assert "**Diff lines:** 1 &nbsp;|&nbsp; **Missing:** 0 &nbsp;|&nbsp; **Covered:** 1" in out
-    assert "- `cps/a.py`: 1/1 covered" in out
+    assert "_No branch coverage data for changed lines (line coverage only)._" in out
+    assert "- `cps/a.py`: 1/1 lines covered" in out
     assert "tests/unit/test_new.py" not in out
     assert ".github/scripts/check_new.py" not in out
 
@@ -845,9 +848,60 @@ def test_fully_covered_changed_file_has_no_missing_lines_detail(
         },
     )
 
+    out = proc.stdout
     assert proc.returncode == 0
-    assert "- `cps/a.py`: 1/1 covered" in proc.stdout
-    assert "missing lines" not in proc.stdout
+    assert "**Diff lines:** 1 &nbsp;|&nbsp; **Missing:** 0 &nbsp;|&nbsp; **Covered:** 1" in out
+    assert "_No branch coverage data for changed lines (line coverage only)._" in out
+    assert "- `cps/a.py`: 1/1 lines covered" in out
+    assert "missing lines" not in out
+
+
+def test_patch_coverage_reports_line_and_branch_metrics(tmp_path, run_quality_script, write_json):
+    coverage_xml = tmp_path / "coverage.xml"
+    coverage_xml.write_text(
+        '''<?xml version="1.0" ?>
+<coverage line-rate="0.8" branch-rate="0.5" lines-covered="2" lines-valid="3" branches-covered="1" branches-valid="2">
+  <packages>
+    <package name="cps">
+      <classes>
+        <class name="a" filename="cps/a.py" line-rate="0.8" branch-rate="0.5">
+          <lines>
+            <line number="11" hits="1"/>
+            <line number="12" hits="1" branch="true" condition-coverage="50% (1/2)" missing-branches="13"/>
+            <line number="13" hits="0"/>
+          </lines>
+        </class>
+      </classes>
+    </package>
+  </packages>
+</coverage>
+''',
+        encoding="utf-8",
+    )
+    changed = write_json(
+        tmp_path / "changed-files.json",
+        [
+            {
+                "filename": "cps/a.py",
+                "status": "modified",
+                "patch": "@@ -10,0 +11,3 @@\n+line11\n+line12\n+line13",
+            }
+        ],
+    )
+
+    proc = run_quality_script(
+        "test_coverage_comment.py",
+        tmp_path,
+        env={"COVERAGE_XML_PATH": str(coverage_xml), "CHANGED_FILES_JSON": str(changed)},
+    )
+
+    out = proc.stdout
+    assert proc.returncode == 0
+    assert "66.7%** line coverage" in out
+    assert "**Diff lines:** 3 &nbsp;|&nbsp; **Missing:** 1 &nbsp;|&nbsp; **Covered:** 2" in out
+    assert "50.0%** branch coverage" in out
+    assert "**Diff branches:** 2 &nbsp;|&nbsp; **Partial/missing:** 1 &nbsp;|&nbsp; **Covered:** 1" in out
+    assert "`cps/a.py`: 2/3 lines covered; missing lines 13; branches 1/2 covered; partial branches 12 (1/2)" in out
 
 
 def test_coverage_xml_without_changed_file_json_does_not_compute_patch(

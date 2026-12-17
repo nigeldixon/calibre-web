@@ -57,6 +57,23 @@ def badge(pct_i, color):
     return f"![coverage](https://img.shields.io/badge/coverage-{pct_i}%25-{color})"
 
 
+def _branch_counts(line):
+    """Return (covered, total) for a branch line, or None."""
+    if str(line.get("branch", "")).lower() != "true":
+        return None
+    cond = line.get("condition-coverage", "")
+    match = re.search(r"\((\d+)/(\d+)\)", cond)
+    if match:
+        covered, total = int(match.group(1)), int(match.group(2))
+        return (covered, total)
+    # Fallback: missing-branches attr exists but no condition-coverage summary.
+    missing = line.get("missing-branches")
+    if missing is None:
+        return None
+    # Can't know total reliably; treat as unknown.
+    return None
+
+
 def coverage_by_file(path):
     by_file = {}
     if not os.path.exists(path):
@@ -79,7 +96,10 @@ def coverage_by_file(path):
             except (TypeError, ValueError):
                 continue
             if number > 0:
-                by_file.setdefault(filename, {})[number] = hits
+                by_file.setdefault(filename, {})[number] = {
+                    "hits": hits,
+                    "branches": _branch_counts(line),
+                }
     return by_file
 
 
@@ -419,6 +439,8 @@ def coverage_section():
         total = 0
         covered = 0
 
+        total_branches = 0
+        covered_branches = 0
         for item in load_changed_files(changed_json_path):
             if item.get("status") == "removed":
                 continue
@@ -434,14 +456,31 @@ def coverage_section():
                 # instead of silently dropping them from the denominator.
                 if filename.endswith(".py") and added and filename not in coverage:
                     total += len(added)
-                    per_file.append((filename, 0, len(added), added))
+                    per_file.append((filename, 0, len(added), added, [], 0, 0))
                 continue
-            missing = [n for n in relevant if file_cov[n] <= 0]
+            missing = [n for n in relevant if (file_cov[n].get("hits", 0) <= 0)]
             file_total = len(relevant)
             file_covered = file_total - len(missing)
             total += file_total
             covered += file_covered
-            per_file.append((filename, file_covered, file_total, missing))
+
+            # Branch coverage: only for executable lines that are branch points.
+            partial_branches = []
+            file_branch_total = 0
+            file_branch_covered = 0
+            for n in relevant:
+                br = file_cov[n].get("branches")
+                if not br:
+                    continue
+                b_cov, b_total = br
+                file_branch_total += b_total
+                file_branch_covered += b_cov
+                if b_cov < b_total:
+                    partial_branches.append(f"{n} ({b_cov}/{b_total})")
+            total_branches += file_branch_total
+            covered_branches += file_branch_covered
+            per_file.append((filename, file_covered, file_total, missing,
+                             partial_branches, file_branch_covered, file_branch_total))
 
         out += ["", "Diff vs changed files in this PR."]
         if total:
@@ -450,18 +489,36 @@ def coverage_section():
             d_color, d_emoji, d_label = pct_to_color(diff_pct)
             out += [
                 "",
-                f"{badge(diff_pct_i, d_color)} **{diff_pct:.1f}%** ({d_label}) {d_emoji}",
+                f"{badge(diff_pct_i, d_color)} **{diff_pct:.1f}%** line coverage ({d_label}) {d_emoji}",
                 "",
                 f"`{bar(diff_pct_i)}` {diff_pct_i}%",
                 "",
                 f"**Diff lines:** {total} &nbsp;|&nbsp; **Missing:** {total - covered} &nbsp;|&nbsp; **Covered:** {covered}",
             ]
+            if total_branches:
+                branch_pct = 100.0 * covered_branches / total_branches
+                branch_pct_i = int(round(branch_pct))
+                b_color, b_emoji, b_label = pct_to_color(branch_pct)
+                out += [
+                    "",
+                    f"{badge(branch_pct_i, b_color)} **{branch_pct:.1f}%** branch coverage ({b_label}) {b_emoji}",
+                    "",
+                    f"`{bar(branch_pct_i)}` {branch_pct_i}%",
+                    "",
+                    f"**Diff branches:** {total_branches} &nbsp;|&nbsp; **Partial/missing:** {total_branches - covered_branches} &nbsp;|&nbsp; **Covered:** {covered_branches}",
+                ]
+            else:
+                out += ["", "_No branch coverage data for changed lines (line coverage only)._"]
             details = []
-            for filename, file_covered, file_total, missing in sorted(per_file):
+            for filename, file_covered, file_total, missing, partial_branches, file_branch_covered, file_branch_total in sorted(per_file):
+                parts = [f"`{filename}`: {file_covered}/{file_total} lines covered"]
                 if missing:
-                    details.append(f"- `{filename}`: {file_covered}/{file_total} covered; missing lines {', '.join(map(str, missing[:20]))}")
-                else:
-                    details.append(f"- `{filename}`: {file_covered}/{file_total} covered")
+                    parts.append(f"missing lines {', '.join(map(str, missing[:20]))}")
+                if file_branch_total:
+                    parts.append(f"branches {file_branch_covered}/{file_branch_total} covered")
+                    if partial_branches:
+                        parts.append(f"partial branches {', '.join(partial_branches[:20])}")
+                details.append("- " + "; ".join(parts))
             out += ["", "<details><summary>Patch coverage details</summary>", ""] + details + ["", "</details>"]
         else:
             out += ["", "_Patch coverage could not be computed for this run._"]

@@ -2919,3 +2919,708 @@ def test_handle_init_request_hardens_proxied_store_response(monkeypatch, app):
     assert response.headers["Content-Type"] == "text/plain"
     assert "connection" not in {key.lower() for key, _ in response.headers}
     assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+def test_mapped_local_books_by_store_id_groups_rows(monkeypatch):
+    class Row:
+        def __init__(self, *vals):
+            self.vals = vals
+        def __getitem__(self, i):
+            return self.vals[i]
+        def __len__(self):
+            return len(self.vals)
+
+    b1 = SimpleNamespace(id=1, uuid="u1")
+    b2 = SimpleNamespace(id=2, uuid="u2")
+    b3 = SimpleNamespace(id=3, uuid="u3")
+    query = RecordingQuery(rows=[Row("Store-GUID", b1), Row("store-guid", b2), Row("other", b3)])
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: query),
+        common_filters=lambda **kwargs: column("common_filter")))
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(kobo_only_shelves_sync=False))
+
+    mapped = kobo._mapped_local_books_by_store_id()
+
+    assert mapped["store-guid"] == [b1, b2]
+    assert mapped["other"] == b3
+
+
+def test_mapped_local_books_by_store_id_returns_empty_on_error(monkeypatch):
+    class BrokenSession:
+        def query(self, *args):
+            raise RuntimeError("boom")
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=BrokenSession()))
+    assert kobo._mapped_local_books_by_store_id() == {}
+
+
+def test_store_cover_url_extracts_image_url():
+    item = {"NewEntitlement": {"BookMetadata": {"Images": [{"ImageUrl": "https://img/cover.jpg"}]}}}
+    assert kobo._store_cover_url(item) == "https://img/cover.jpg"
+    item2 = {"NewEntitlement": {"BookMetadata": {"CoverImageId": "abc123"}}}
+    assert kobo._store_cover_url(item2).endswith("/abc123/1650/2200/false/image.jpg")
+
+
+def test_ensure_local_cover_from_store_fetches_when_missing(monkeypatch, tmp_path):
+    book = SimpleNamespace(has_cover=False, path="Author/Book", title="Book")
+    monkeypatch.setattr(kobo.config, "get_book_path", lambda: str(tmp_path), raising=False)
+    monkeypatch.setattr(kobo.config, "config_use_google_drive", False, raising=False)
+    monkeypatch.setattr(kobo, "_store_cover_url", lambda item: "https://img/cover.jpg")
+
+    class FakeResp:
+        status_code = 200
+        content = b"jpegdata"
+        headers = {"content-type": "image/jpeg"}
+    monkeypatch.setattr(kobo.requests, "get", lambda *a, **k: FakeResp())
+
+    class FakeSession:
+        def merge(self, obj): self.merged = obj
+        def commit(self): self.committed = True
+        def rollback(self): self.rolled_back = True
+    fake_session = FakeSession()
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=fake_session))
+
+    assert kobo._ensure_local_cover_from_store(book, {"dummy": True}) is True
+    assert book.has_cover == 1
+    cover = tmp_path / "Author" / "Book" / "cover.jpg"
+    assert cover.read_bytes() == b"jpegdata"
+
+
+def test_ensure_local_cover_from_store_skips_when_cover_exists(monkeypatch):
+    book = SimpleNamespace(has_cover=True)
+    assert kobo._ensure_local_cover_from_store(book, {}) is False
+
+
+def test_merge_local_metadata_into_store_item_preserves_download_and_overlays_local(monkeypatch):
+    monkeypatch.setattr(kobo, "current_time", lambda: "2026-01-01T00:00:00Z")
+    local_book = SimpleNamespace(uuid="local-uuid", has_cover=True)
+    monkeypatch.setattr(kobo, "get_metadata", lambda book: {
+        "Title": "Local Title", "Description": "Local desc", "DownloadUrls": ["should-not-win"],
+        "EntitlementId": "wrong", "Publisher": "Local Pub"})
+    monkeypatch.setattr(kobo, "get_cover_image_id", lambda book: "local-cover-id")
+    item = {"NewEntitlement": {
+        "BookEntitlement": {"Id": "store-id", "RevisionId": "store-rev"},
+        "BookMetadata": {
+            "Title": "Store Title", "EntitlementId": "store-id", "RevisionId": "store-rev",
+            "CrossRevisionId": "store-cross", "WorkId": "store-work",
+            "DownloadUrls": [{"Format": "KEPUB", "Url": "https://store/download"}],
+            "ExternalIds": ["ext1"],
+        },
+        "ReadingState": {"EntitlementId": "store-id", "StatusInfo": {"Status": "Reading"}, "Statistics": {"PercentRead": 1}},
+    }}
+
+    merged = kobo._merge_local_metadata_into_store_item(item, local_book)
+    meta = merged["NewEntitlement"]["BookMetadata"]
+    ent = merged["NewEntitlement"]["BookEntitlement"]
+    rs = merged["NewEntitlement"]["ReadingState"]
+
+    assert meta["Title"] == "Local Title"
+    assert meta["Description"] == "Local desc"
+    assert meta["Publisher"] == "Local Pub"
+    assert meta["DownloadUrls"] == [{"Format": "KEPUB", "Url": "https://store/download"}]
+    assert meta["EntitlementId"] == "local-uuid"
+    assert meta["RevisionId"] == "local-uuid"
+    assert meta["CrossRevisionId"] == "local-uuid"
+    assert meta["WorkId"] == "local-uuid"
+    assert meta["CoverImageId"] == "local-cover-id"
+    assert "store-id" in meta["ExternalIds"]
+    assert ent["Id"] == "local-uuid"
+    assert ent["Accessibility"] == "Full"
+    assert ent["ActivePeriod"]["From"] == "2026-01-01T00:00:00Z"
+    assert rs["EntitlementId"] == "local-uuid"
+    assert "StatusInfo" not in rs
+    assert "Statistics" not in rs
+
+
+def test_filter_duplicate_store_results_merges_multiple_mapped_local_books(monkeypatch):
+    monkeypatch.setattr(kobo, "current_time", lambda: "2026-01-01T00:00:00Z")
+    monkeypatch.setattr(kobo, "get_cover_image_id", lambda b: f"cover-{b.uuid}")
+    monkeypatch.setattr(kobo, "_ensure_local_cover_from_store", lambda *a, **k: False)
+    monkeypatch.setattr(kobo, "get_metadata", lambda book: {"Title": book.title, "Description": book.desc})
+
+    store_item = {"NewEntitlement": {
+        "BookEntitlement": {"Id": "store-id"},
+        "BookMetadata": {"EntitlementId": "store-id", "Title": "Store", "DownloadUrls": [{"Url": "u"}]},
+        "ReadingState": {"EntitlementId": "store-id", "StatusInfo": {"Status": "Reading"}},
+    }}
+    b1 = SimpleNamespace(uuid="u1", title="Local 1", desc="d1", has_cover=True, data=[])
+    b2 = SimpleNamespace(uuid="u2", title="Local 2", desc="d2", has_cover=False, data=[SimpleNamespace(format="KEPUB")])
+    b3 = SimpleNamespace(uuid="u3", title="Local 3", desc="d3", has_cover=False, data=[])
+
+    result = kobo._filter_duplicate_store_results([store_item], {"store-id": [b1, b2, b3]})
+
+    assert len(result) == 2
+    titles = [r["NewEntitlement"]["BookMetadata"]["Title"] for r in result]
+    assert titles == ["Local 1", "Local 3"]
+    assert result[0]["NewEntitlement"]["BookMetadata"]["EntitlementId"] == "u1"
+    assert result[1]["NewEntitlement"]["BookMetadata"]["EntitlementId"] == "u3"
+    for r in result:
+        assert r["NewEntitlement"]["BookMetadata"]["DownloadUrls"] == [{"Url": "u"}]
+        assert "StatusInfo" not in r["NewEntitlement"]["ReadingState"]
+    assert store_item["NewEntitlement"]["BookMetadata"]["Title"] == "Store"
+
+
+def test_generate_sync_response_merges_mapped_metadata_only_books(monkeypatch, app):
+    store_results = [
+        {"NewEntitlement": {
+            "BookEntitlement": {"Id": "store-guid"},
+            "BookMetadata": {"Title": "Store title", "EntitlementId": "store-guid", "DownloadUrls": [{"Url": "https://kobo/dl"}]},
+            "ReadingState": {"EntitlementId": "store-guid", "StatusInfo": {"Status": "Reading"}},
+        }},
+        {"NewEntitlement": {"BookEntitlement": {"Id": "other"}, "BookMetadata": {"Title": "Other"}}},
+    ]
+    store_response = SimpleNamespace(
+        headers={"x-kobo-synctoken": "store-token", "x-kobo-sync": "continue"},
+        json=lambda: store_results)
+    local_book = SimpleNamespace(uuid="local-uuid", title="Local title", has_cover=False, data=[])
+    captured = {}
+
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda token: store_response)
+    monkeypatch.setattr(kobo, "_mapped_local_books_by_store_id", lambda: {"store-guid": local_book})
+    monkeypatch.setattr(kobo, "_ensure_local_cover_from_store", lambda *a, **k: False)
+    monkeypatch.setattr(kobo, "get_metadata", lambda b: {"Title": b.title, "Description": "local"})
+    monkeypatch.setattr(kobo, "get_cover_image_id", lambda b: "cover")
+    monkeypatch.setattr(kobo, "current_time", lambda: "2026-01-01T00:00:00Z")
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(name="admin"))
+    monkeypatch.setattr(kobo.kobo_store_import, "capture_store_sync_results",
+                        lambda results, user: captured.setdefault("results", results))
+
+    token = SyncTokenService.SyncToken()
+    with app.app_context():
+        response = kobo.generate_sync_response(token, [{"Local": True}])
+
+    payload = json.loads(response.get_data(as_text=True))
+    # local mapped entitlement comes first; other store item remains
+    assert payload[0] == {"Local": True}
+    merged = payload[1]["NewEntitlement"]["BookMetadata"]
+    assert merged["Title"] == "Local title"
+    assert merged["EntitlementId"] == "local-uuid"
+    assert merged["DownloadUrls"] == [{"Url": "https://kobo/dl"}]
+    assert payload[2]["NewEntitlement"]["BookMetadata"]["Title"] == "Other"
+    # capture saw only unmapped candidate (other)
+    assert [i["NewEntitlement"]["BookMetadata"]["Title"] for i in captured["results"]] == ["Other"]
+
+
+def test_handle_metadata_request_serves_merged_local_store_for_metadata_only_book(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    book = SimpleNamespace(uuid="local-uuid", data=[], has_cover=True,
+                           identifiers=[SimpleNamespace(type="kobo", val="store-id")])
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(get_book_by_uuid=lambda u: book))
+    monkeypatch.setattr(kobo, "_fetch_store_book_metadata", lambda store_id: {
+        "Title": "Store", "DownloadUrls": [{"Url": "u"}], "EntitlementId": "store-id", "RevisionId": "store-id"})
+    monkeypatch.setattr(kobo, "get_metadata", lambda b: {"Title": "Local", "Description": "Local desc"})
+    monkeypatch.setattr(kobo, "get_cover_image_id", lambda b: "local-cover")
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(is_authenticated=True, role_download=lambda: True))
+
+    with app.test_request_context("/kobo/token/v1/library/local-uuid/metadata"):
+        resp = _unwrap(kobo.HandleMetadataRequest)("local-uuid")
+
+    payload = json.loads(resp.get_data(as_text=True))
+    assert payload[0]["Title"] == "Local"
+    assert payload[0]["Description"] == "Local desc"
+    assert payload[0]["DownloadUrls"] == [{"Url": "u"}]
+    assert payload[0]["EntitlementId"] == "local-uuid"
+    assert payload[0]["CoverImageId"] == "local-cover"
+
+
+def test_handle_metadata_request_falls_back_when_proxy_disabled(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", False, raising=False)
+    book = SimpleNamespace(uuid="local-uuid", data=[], has_cover=False,
+                           identifiers=[SimpleNamespace(type="kobo", val="store-id")])
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(get_book_by_uuid=lambda u: book))
+    called = {}
+    def _proxy():
+        called["called"] = True
+        return "proxied"
+    monkeypatch.setattr(kobo, "redirect_or_proxy_request", _proxy)
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(is_authenticated=True, role_download=lambda: True))
+
+    with app.test_request_context("/kobo/token/v1/library/local-uuid/metadata"):
+        resp = _unwrap(kobo.HandleMetadataRequest)("local-uuid")
+
+    assert called["called"] is True
+    assert resp == "proxied"
+
+
+def test_ensure_local_cover_from_store_branches(monkeypatch, tmp_path):
+    # missing url
+    monkeypatch.setattr(kobo.config, "config_use_google_drive", False, raising=False)
+    monkeypatch.setattr(kobo, "_store_cover_url", lambda item: None)
+    book = SimpleNamespace(has_cover=False, path="A/B", title="B")
+    assert kobo._ensure_local_cover_from_store(book, {}) is False
+
+    # google drive
+    monkeypatch.setattr(kobo.config, "config_use_google_drive", True, raising=False)
+    monkeypatch.setattr(kobo, "_store_cover_url", lambda item: "https://img")
+    assert kobo._ensure_local_cover_from_store(book, {}) is False
+
+    # bad response/content-type
+    monkeypatch.setattr(kobo.config, "config_use_google_drive", False, raising=False)
+    monkeypatch.setattr(kobo.config, "get_book_path", lambda: str(tmp_path), raising=False)
+    class BadResp:
+        status_code = 200
+        content = b"data"
+        headers = {"content-type": "text/html"}
+    monkeypatch.setattr(kobo.requests, "get", lambda *a, **k: BadResp())
+    fake_session = SimpleNamespace(merge=lambda o: None, commit=lambda: None, rollback=lambda: None)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=fake_session))
+    assert kobo._ensure_local_cover_from_store(book, {}) is False
+
+
+def test_fetch_store_book_metadata_paths(monkeypatch, app):
+    # success list payload
+    with app.test_request_context("/kobo/x", headers={"Host": "local", "Content-Length": "0"}):
+        monkeypatch.setattr(kobo.requests, "get", lambda *a, **k: SimpleNamespace(status_code=200, json=lambda: [{"a": 1}]))
+        assert kobo._fetch_store_book_metadata("id") == {"a": 1}
+    # non-200
+    with app.test_request_context("/kobo/x"):
+        monkeypatch.setattr(kobo.requests, "get", lambda *a, **k: SimpleNamespace(status_code=500, json=lambda: {}))
+        assert kobo._fetch_store_book_metadata("id") is None
+    # bad json
+    with app.test_request_context("/kobo/x"):
+        class Bad:
+            status_code = 200
+            def json(self):
+                raise ValueError("nope")
+        monkeypatch.setattr(kobo.requests, "get", lambda *a, **k: Bad())
+        assert kobo._fetch_store_book_metadata("id") is None
+    # exception
+    with app.test_request_context("/kobo/x"):
+        def boom(*a, **k):
+            raise RuntimeError("boom")
+        monkeypatch.setattr(kobo.requests, "get", boom)
+        assert kobo._fetch_store_book_metadata("id") is None
+
+
+def test_mapped_store_id_for_book_and_merge_guards(monkeypatch):
+    book = SimpleNamespace(identifiers=[SimpleNamespace(type="KOBO", val=" store-id ")])
+    assert kobo._mapped_store_id_for_book(book) == "store-id"
+    assert kobo._mapped_store_id_for_book(SimpleNamespace(identifiers=[])) is None
+
+    # merge guards
+    assert kobo._merge_local_metadata_into_store_item("notdict", None) == "notdict"
+    item = {"NewEntitlement": "notdict"}
+    assert kobo._merge_local_metadata_into_store_item(item, SimpleNamespace(uuid="u")) == item
+
+
+def test_generate_sync_response_handles_non_json_and_non_list(monkeypatch, app):
+    token = SyncTokenService.SyncToken()
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(name="admin"))
+
+    class BadJson:
+        headers = {"x-kobo-synctoken": "t"}
+        status_code = 200
+        text = "not json"
+        def json(self):
+            raise ValueError("bad")
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda t: BadJson())
+    monkeypatch.setattr(kobo, "_mapped_local_books_by_store_id", lambda: {})
+    monkeypatch.setattr(kobo, "_local_kobo_identifier_values", lambda: set())
+    monkeypatch.setattr(kobo.kobo_store_import, "capture_store_sync_results", lambda *a, **k: None)
+    with app.app_context():
+        resp = kobo.generate_sync_response(token, [{"Local": True}])
+    payload = json.loads(resp.get_data(as_text=True))
+    assert payload == [{"Local": True}]
+
+    # non-list
+    class ObjResp:
+        headers = {"x-kobo-synctoken": "t2"}
+        status_code = 200
+        text = "{}"
+        def json(self):
+            return {"oops": True}
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda t: ObjResp())
+    token2 = SyncTokenService.SyncToken()
+    with app.app_context():
+        resp = kobo.generate_sync_response(token2, [])
+    assert json.loads(resp.get_data(as_text=True)) == []
+
+
+def test_handle_metadata_request_no_store_metadata_falls_back(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    book = SimpleNamespace(uuid="local-uuid", data=[], has_cover=False,
+                           identifiers=[SimpleNamespace(type="kobo", val="store-id")])
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(get_book_by_uuid=lambda u: book))
+    monkeypatch.setattr(kobo, "_fetch_store_book_metadata", lambda store_id: None)
+    called = {}
+    def _proxy():
+        called["called"] = True
+        return "proxied"
+    monkeypatch.setattr(kobo, "redirect_or_proxy_request", _proxy)
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(is_authenticated=True, role_download=lambda: True))
+    with app.test_request_context("/kobo/token/v1/library/local-uuid/metadata"):
+        resp = _unwrap(kobo.HandleMetadataRequest)("local-uuid")
+    assert called["called"] is True
+    assert resp == "proxied"
+
+
+def test_mapped_local_books_by_store_id_kobo_only_shelves_sync(monkeypatch):
+    query = RecordingQuery(rows=[])
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: query),
+        common_filters=lambda **kwargs: column("common_filter")))
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(kobo_only_shelves_sync=True, id=7))
+
+    mapped = kobo._mapped_local_books_by_store_id()
+
+    assert mapped == {}
+    assert query.joins  # shelf joins applied
+
+
+def test_mapped_local_books_by_store_id_ignores_bad_rows(monkeypatch):
+    b = SimpleNamespace(id=1)
+    query = RecordingQuery(rows=[("store-only",), ("", b), ("ok", b)])
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: query),
+        common_filters=None))
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(kobo_only_shelves_sync=False))
+
+    mapped = kobo._mapped_local_books_by_store_id()
+
+    assert mapped == {"ok": b}
+
+
+def test_store_cover_url_fallbacks():
+    assert kobo._store_cover_url("nope") is None
+    assert kobo._store_cover_url({"NewEntitlement": {"BookMetadata": {"Images": ["bad", {"Url": " https://img/u "}]}}}) == "https://img/u"
+    # No Images entry: falls back to CoverImageId-derived CDN URL.
+    assert kobo._store_cover_url({"NewEntitlement": {"BookMetadata": {"CoverImageId": "id-1"}}}).endswith("/id-1/1650/2200/false/image.jpg")
+    assert kobo._store_cover_url({"NewEntitlement": {"BookMetadata": {}}}) is None
+
+
+def test_ensure_local_cover_from_store_exception_rolls_back(monkeypatch, tmp_path):
+    book = SimpleNamespace(has_cover=False, path="A/B", title="B")
+    monkeypatch.setattr(kobo.config, "config_use_google_drive", False, raising=False)
+    monkeypatch.setattr(kobo.config, "get_book_path", lambda: str(tmp_path), raising=False)
+    monkeypatch.setattr(kobo, "_store_cover_url", lambda item: "https://img/cover.jpg")
+
+    def boom(*a, **k):
+        raise RuntimeError("network down")
+    monkeypatch.setattr(kobo.requests, "get", boom)
+
+    state = {"rolled_back": False}
+    fake_session = SimpleNamespace(merge=lambda o: None, commit=lambda: None,
+                                   rollback=lambda: state.__setitem__("rolled_back", True))
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=fake_session))
+
+    assert kobo._ensure_local_cover_from_store(book, {"x": 1}) is False
+    assert state["rolled_back"] is True
+
+
+def test_merge_local_metadata_into_store_item_no_uuid_and_missing_entitlement(monkeypatch):
+    monkeypatch.setattr(kobo, "current_time", lambda: "2026-01-01T00:00:00Z")
+    local_book = SimpleNamespace(uuid="", has_cover=False)
+    monkeypatch.setattr(kobo, "get_metadata", lambda book: {"Title": "Local"})
+    monkeypatch.setattr(kobo, "get_cover_image_id", lambda book: "cover")
+    item = {"NewEntitlement": {
+        "BookMetadata": {"EntitlementId": "store-id", "Title": "Store", "DownloadUrls": [{"Url": "u"}]},
+        # no BookEntitlement / ReadingState
+    }}
+
+    merged = kobo._merge_local_metadata_into_store_item(item, local_book)
+    meta = merged["NewEntitlement"]["BookMetadata"]
+    assert meta["Title"] == "Local"
+    assert meta["DownloadUrls"] == [{"Url": "u"}]
+    # no local uuid means store ids remain
+    assert meta["EntitlementId"] == "store-id"
+
+
+def test_generate_sync_response_handles_bad_json_and_non_list(monkeypatch, app):
+    token = SyncTokenService.SyncToken()
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(name="admin"))
+    monkeypatch.setattr(kobo, "_mapped_local_books_by_store_id", lambda: {})
+    monkeypatch.setattr(kobo, "_local_kobo_identifier_values", lambda: set())
+    captured = {}
+    monkeypatch.setattr(kobo.kobo_store_import, "capture_store_sync_results",
+                        lambda results, user: captured.setdefault("results", results))
+
+    class BadJson:
+        headers = {"x-kobo-synctoken": "t"}
+        status_code = 502
+        text = "<html>bad</html>"
+        def json(self):
+            raise ValueError("bad")
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda t: BadJson())
+    with app.app_context():
+        resp = kobo.generate_sync_response(token, [{"Local": True}])
+    assert json.loads(resp.get_data(as_text=True)) == [{"Local": True}]
+    assert captured["results"] == []
+
+    class NotList:
+        headers = {"x-kobo-synctoken": "t2"}
+        status_code = 200
+        text = "{}"
+        def json(self):
+            return {"oops": True}
+    captured.clear()
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda t: NotList())
+    token2 = SyncTokenService.SyncToken()
+    with app.app_context():
+        resp = kobo.generate_sync_response(token2, [])
+    assert json.loads(resp.get_data(as_text=True)) == []
+    assert captured["results"] == []
+
+
+def test_generate_sync_response_store_error_is_swallowed(monkeypatch, app):
+    token = SyncTokenService.SyncToken()
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda t: (_ for _ in ()).throw(RuntimeError("boom")))
+    with app.app_context():
+        resp = kobo.generate_sync_response(token, [{"Local": True}])
+    assert json.loads(resp.get_data(as_text=True)) == [{"Local": True}]
+
+
+def test_handle_metadata_request_preserves_download_fields_and_handles_no_cover(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    book = SimpleNamespace(uuid="local-uuid", data=[], has_cover=False,
+                           identifiers=[SimpleNamespace(type="kobo", val="store-id")])
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(get_book_by_uuid=lambda u: book))
+    monkeypatch.setattr(kobo, "_fetch_store_book_metadata", lambda store_id: {
+        "Title": "Store", "DownloadUrls": [{"Url": "store-url"}], "EntitlementId": "store-id", "RevisionId": "store-id",
+        "IsPreOrder": False})
+    # include preserved fields in local metadata to hit continue branches
+    monkeypatch.setattr(kobo, "get_metadata", lambda b: {"Title": "Local", "DownloadUrls": ["local-should-not-win"], "IsPreOrder": True})
+    monkeypatch.setattr(kobo, "get_cover_image_id", lambda b: (_ for _ in ()).throw(AssertionError("no cover")))
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(is_authenticated=True, role_download=lambda: True))
+
+    with app.test_request_context("/kobo/token/v1/library/local-uuid/metadata"):
+        resp = _unwrap(kobo.HandleMetadataRequest)("local-uuid")
+
+    payload = json.loads(resp.get_data(as_text=True))
+    assert payload[0]["Title"] == "Local"
+    # store download/auth fields preserved over local values
+    assert payload[0]["DownloadUrls"] == [{"Url": "store-url"}]
+    assert payload[0]["IsPreOrder"] is False
+    assert "CoverImageId" not in payload[0]
+
+
+def test_mapped_store_id_for_book_handles_bad_identifiers(monkeypatch):
+    class Bad:
+        @property
+        def identifiers(self):
+            raise RuntimeError("boom")
+    assert kobo._mapped_store_id_for_book(Bad()) is None
+
+def test_merge_local_metadata_into_store_item_no_uuid_and_missing_entitlement(monkeypatch):
+    monkeypatch.setattr(kobo, "current_time", lambda: "2026-01-01T00:00:00Z")
+    local_book = SimpleNamespace(uuid="", has_cover=False)
+    monkeypatch.setattr(kobo, "get_metadata", lambda book: {"Title": "Local"})
+    monkeypatch.setattr(kobo, "get_cover_image_id", lambda book: "cover")
+    item = {"NewEntitlement": {
+        "BookMetadata": {"EntitlementId": "store-id", "Title": "Store", "DownloadUrls": [{"Url": "u"}]},
+        # no BookEntitlement / ReadingState
+    }}
+
+    merged = kobo._merge_local_metadata_into_store_item(item, local_book)
+    meta = merged["NewEntitlement"]["BookMetadata"]
+    assert meta["Title"] == "Local"
+    assert meta["DownloadUrls"] == [{"Url": "u"}]
+    # no local uuid means store ids remain
+    assert meta["EntitlementId"] == "store-id"
+
+
+def test_generate_sync_response_handles_bad_json_and_non_list(monkeypatch, app):
+    token = SyncTokenService.SyncToken()
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(name="admin"))
+    monkeypatch.setattr(kobo, "_mapped_local_books_by_store_id", lambda: {})
+    monkeypatch.setattr(kobo, "_local_kobo_identifier_values", lambda: set())
+    captured = {}
+    monkeypatch.setattr(kobo.kobo_store_import, "capture_store_sync_results",
+                        lambda results, user: captured.setdefault("results", results))
+
+    class BadJson:
+        headers = {"x-kobo-synctoken": "t"}
+        status_code = 502
+        text = "<html>bad</html>"
+        def json(self):
+            raise ValueError("bad")
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda t: BadJson())
+    with app.app_context():
+        resp = kobo.generate_sync_response(token, [{"Local": True}])
+    assert json.loads(resp.get_data(as_text=True)) == [{"Local": True}]
+    assert captured["results"] == []
+
+    class NotList:
+        headers = {"x-kobo-synctoken": "t2"}
+        status_code = 200
+        text = "{}"
+        def json(self):
+            return {"oops": True}
+    captured.clear()
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda t: NotList())
+    token2 = SyncTokenService.SyncToken()
+    with app.app_context():
+        resp = kobo.generate_sync_response(token2, [])
+    assert json.loads(resp.get_data(as_text=True)) == []
+    assert captured["results"] == []
+
+
+def test_generate_sync_response_store_error_is_swallowed(monkeypatch, app):
+    token = SyncTokenService.SyncToken()
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    monkeypatch.setattr(kobo, "make_request_to_kobo_store", lambda t: (_ for _ in ()).throw(RuntimeError("boom")))
+    with app.app_context():
+        resp = kobo.generate_sync_response(token, [{"Local": True}])
+    assert json.loads(resp.get_data(as_text=True)) == [{"Local": True}]
+
+
+
+def test_mapped_store_id_for_book_handles_bad_identifiers(monkeypatch):
+    class Bad:
+        @property
+        def identifiers(self):
+            raise RuntimeError("boom")
+    assert kobo._mapped_store_id_for_book(Bad()) is None
+
+
+def test_store_cover_url_skips_bad_images_and_uses_image_id(monkeypatch):
+    # images has entries but none usable -> falls back to image id
+    item = {"NewEntitlement": {"BookMetadata": {"Images": [{"ImageUrl": ""}, {"no": "url"}], "ImageId": "abc123"}}}
+    assert kobo._store_cover_url(item).endswith("/abc123/1650/2200/false/image.jpg")
+    # image id missing/blank
+    assert kobo._store_cover_url({"NewEntitlement": {"BookMetadata": {"Images": [{"ImageUrl": ""}], "CoverImageId": "  "}}}) is None
+
+
+def test_ensure_local_cover_from_store_handles_missing_url_and_write_errors(monkeypatch, tmp_path):
+    book = SimpleNamespace(has_cover=False, path="A/B", title="B")
+    monkeypatch.setattr(kobo.config, "config_use_google_drive", False, raising=False)
+    monkeypatch.setattr(kobo.config, "get_book_path", lambda: str(tmp_path), raising=False)
+    # no url
+    monkeypatch.setattr(kobo, "_store_cover_url", lambda item: None)
+    assert kobo._ensure_local_cover_from_store(book, {}) is False
+
+    # response not ok
+    monkeypatch.setattr(kobo, "_store_cover_url", lambda item: "https://img/cover.jpg")
+    class BadResp:
+        status_code = 404
+        content = b"x"
+        headers = {"content-type": "image/jpeg"}
+    monkeypatch.setattr(kobo.requests, "get", lambda *a, **k: BadResp())
+    fake_session = SimpleNamespace(merge=lambda o: None, commit=lambda: None, rollback=lambda: None)
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=fake_session))
+    assert kobo._ensure_local_cover_from_store(book, {}) is False
+
+
+def test_merge_local_metadata_no_uuid_still_clears_nothing_when_no_entitlement(monkeypatch):
+    monkeypatch.setattr(kobo, "current_time", lambda: "2026-01-01T00:00:00Z")
+    local_book = SimpleNamespace(uuid="", has_cover=False)
+    monkeypatch.setattr(kobo, "get_metadata", lambda book: {"Title": "Local", "DownloadUrls": ["x"]})
+    item = {"ChangedEntitlement": {
+        "BookMetadata": {"EntitlementId": "store-id", "Title": "Store", "DownloadUrls": [{"Url": "u"}]},
+        "BookEntitlement": {"Id": "store-id"},
+        "ReadingState": {"EntitlementId": "store-id", "StatusInfo": {"Status": "Reading"}},
+    }}
+    merged = kobo._merge_local_metadata_into_store_item(item, local_book)
+    ent = merged["ChangedEntitlement"]["BookEntitlement"]
+    # no local uuid => keep store id but still set activation fields
+    assert ent["Id"] == "store-id"
+    assert ent["Accessibility"] == "Full"
+    # reading state not rewritten without local uuid
+    assert merged["ChangedEntitlement"]["ReadingState"]["EntitlementId"] == "store-id"
+
+
+def test_handle_metadata_request_mapped_book_no_uuid(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    book = SimpleNamespace(uuid="", data=[], has_cover=False,
+                           identifiers=[SimpleNamespace(type="kobo", val="store-id")])
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(get_book_by_uuid=lambda u: book))
+    monkeypatch.setattr(kobo, "_fetch_store_book_metadata", lambda store_id: {
+        "Title": "Store", "DownloadUrls": [{"Url": "u"}], "EntitlementId": "store-id"})
+    monkeypatch.setattr(kobo, "get_metadata", lambda b: {"Title": "Local"})
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(is_authenticated=True, role_download=lambda: True))
+
+    with app.test_request_context("/kobo/token/v1/library/local-uuid/metadata"):
+        resp = _unwrap(kobo.HandleMetadataRequest)("local-uuid")
+
+    payload = json.loads(resp.get_data(as_text=True))
+    assert payload[0]["Title"] == "Local"
+    assert payload[0]["EntitlementId"] == "store-id"  # unchanged when no local uuid
+
+
+def test_mapped_store_id_for_book_skips_blank_identifier(monkeypatch):
+    book = SimpleNamespace(identifiers=[
+        SimpleNamespace(type="kobo", val="   "),
+        SimpleNamespace(type="kobo", val="store-id"),
+    ])
+    assert kobo._mapped_store_id_for_book(book) == "store-id"
+
+
+def test_mapped_local_books_by_store_id_handles_index_error_row(monkeypatch):
+    class BadRow:
+        def __getitem__(self, idx):
+            raise IndexError("boom")
+    query = RecordingQuery(rows=[BadRow()])
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        session=SimpleNamespace(query=lambda *args: query),
+        common_filters=None))
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(kobo_only_shelves_sync=False))
+    assert kobo._mapped_local_books_by_store_id() == {}
+
+
+def test_ensure_local_cover_from_store_rollback_failure_is_swallowed(monkeypatch, tmp_path):
+    book = SimpleNamespace(has_cover=False, path="A/B", title="B")
+    monkeypatch.setattr(kobo.config, "config_use_google_drive", False, raising=False)
+    monkeypatch.setattr(kobo.config, "get_book_path", lambda: str(tmp_path), raising=False)
+    monkeypatch.setattr(kobo, "_store_cover_url", lambda item: "https://img/cover.jpg")
+    monkeypatch.setattr(kobo.requests, "get", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("network down")))
+    fake_session = SimpleNamespace(merge=lambda o: None, commit=lambda: None,
+                                   rollback=lambda: (_ for _ in ()).throw(RuntimeError("rb fail")))
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(session=fake_session))
+    assert kobo._ensure_local_cover_from_store(book, {"x": 1}) is False
+
+
+def test_merge_local_metadata_into_store_item_non_dict_returns_item():
+    assert kobo._merge_local_metadata_into_store_item("not-a-dict", SimpleNamespace(uuid="u")) == "not-a-dict"
+
+
+def test_fetch_store_book_metadata_shapes(monkeypatch, app):
+    # list with no dicts
+    class R:
+        status_code = 200
+        def json(self):
+            return ["x", 1]
+    monkeypatch.setattr(kobo.requests, "get", lambda *a, **k: R())
+    with app.test_request_context("/kobo/x", headers={"X-Kobo-UserKey": "u"}):
+        assert kobo._fetch_store_book_metadata("id") is None
+
+    # dict payload
+    class R2:
+        status_code = 200
+        def json(self):
+            return {"Title": "T"}
+    monkeypatch.setattr(kobo.requests, "get", lambda *a, **k: R2())
+    with app.test_request_context("/kobo/x", headers={"X-Kobo-UserKey": "u"}):
+        assert kobo._fetch_store_book_metadata("id") == {"Title": "T"}
+
+    # unexpected type
+    class R3:
+        status_code = 200
+        def json(self):
+            return 123
+    monkeypatch.setattr(kobo.requests, "get", lambda *a, **k: R3())
+    with app.test_request_context("/kobo/x", headers={"X-Kobo-UserKey": "u"}):
+        assert kobo._fetch_store_book_metadata("id") is None
+
+
+def test_handle_metadata_request_no_store_id_and_no_metadata(monkeypatch, app):
+    monkeypatch.setattr(kobo.config, "config_kobo_proxy", True, raising=False)
+    # no store id mapping -> falls through to redirect/proxy
+    book = SimpleNamespace(uuid="local-uuid", data=[], has_cover=False, identifiers=[])
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(get_book_by_uuid=lambda u: book))
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(is_authenticated=True, role_download=lambda: True))
+    from flask import make_response as _mr
+    monkeypatch.setattr(kobo, "redirect_or_proxy_request", lambda: _mr("proxied", 307))
+    with app.test_request_context("/kobo/token/v1/library/local-uuid/metadata"):
+        resp = _unwrap(kobo.HandleMetadataRequest)("local-uuid")
+    assert resp.status_code == 307
+
+    # mapped but store metadata fetch returns None -> falls through to redirect/proxy
+    book2 = SimpleNamespace(uuid="local-uuid", data=[], has_cover=False,
+                            identifiers=[SimpleNamespace(type="kobo", val="store-id")])
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(get_book_by_uuid=lambda u: book2))
+    monkeypatch.setattr(kobo, "_fetch_store_book_metadata", lambda store_id: None)
+    with app.test_request_context("/kobo/token/v1/library/local-uuid/metadata"):
+        resp = _unwrap(kobo.HandleMetadataRequest)("local-uuid")
+    assert resp.status_code == 307

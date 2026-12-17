@@ -81,6 +81,7 @@ def live_server(tmp_path_factory):
         cmd = [
             sys.executable, "-m", "coverage", "run",
             "--parallel-mode",
+            "--branch",
             "--data-file", cov_data,
             "--source", "cps",
             "--omit", "*/tests/*",
