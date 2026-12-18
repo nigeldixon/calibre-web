@@ -28,7 +28,7 @@ import unidecode
 from uuid import uuid4
 
 from sqlite3 import OperationalError as sqliteOperationalError
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy import Table, Column, ForeignKey, CheckConstraint
 from sqlalchemy import String, Integer, Boolean, TIMESTAMP, Float
 from sqlalchemy.orm import relationship, sessionmaker, scoped_session, selectinload
@@ -741,6 +741,13 @@ class CalibreDB:
                                        isolation_level="SERIALIZABLE",
                                        connect_args={'check_same_thread': False},
                                        poolclass=StaticPool)
+
+            # Calibre's metadata.db has triggers that call user-defined
+            # functions (title_sort/uuid4) on book updates. Register them on
+            # every raw connection up front so ordinary ORM writes cannot fail
+            # with "no such function: title_sort".
+            event.listen(engine, "connect", register_calibre_functions)
+
             with engine.begin() as connection:
                 connection.execute(text('PRAGMA cache_size = 10000;'))
                 connection.execute(text("attach database '{}' as calibre;".format(dbpath.replace("'", "''"))))
@@ -1212,28 +1219,18 @@ class CalibreDB:
 
     def create_functions(self, config=None):
         # user defined sort function for calibre databases (Series, etc.)
-        def _title_sort(title):
-            # calibre sort stuff
-            title_pat = re.compile(config.config_title_regex, re.IGNORECASE)
-            match = title_pat.search(title)
-            if match:
-                prep = match.group(1)
-                title = title[len(prep):] + ', ' + prep
-            return strip_whitespaces(title)
+        # Keep per-call registration for callers that pass an explicit config,
+        # but rely on register_calibre_functions for the common case so every
+        # connection has the helpers installed.
+        register_calibre_functions(self._connection(), config=config)
 
+    def _connection(self):
         try:
             # sqlalchemy <1.4.24 and sqlalchemy 2.0
-            conn = self.session.connection().connection.driver_connection
+            return self.session.connection().connection.driver_connection
         except AttributeError:
             # sqlalchemy >1.4.24
-            conn = self.session.connection().connection.connection
-        try:
-            if config:
-                conn.create_function("title_sort", 1, _title_sort)
-            conn.create_function('uuid4', 0, lambda: str(uuid4()))
-            conn.create_function("lower", 1, lcase)
-        except sqliteOperationalError:
-            pass
+            return self.session.connection().connection.connection
 
     def reconnect_db(self, config, app_db_path):
         # self.dispose()
@@ -1249,6 +1246,41 @@ def lcase(s):
         _log = logger.create()
         _log.error_or_exception(ex)
         return s.lower()
+
+
+def _default_title_regex():
+    return (r"^(A|The|An|Der|Die|Das|Den|Ein|Eine"
+            r"|Einen|Dem|Des|Einem|Eines|Le|La|Les|L'|Un|Une)(\s+|(?<='))")
+
+
+def register_calibre_functions(dbapi_connection, connection_record=None, config=None):
+    """Register the SQLite helpers Calibre's schema triggers depend on.
+
+    SQLite user-defined functions are per-connection. Calibre's metadata.db
+    ships triggers such as ``books_update_trg`` that call ``title_sort`` and
+    ``uuid4`` during book writes, so they must exist on the connection used by
+    SQLAlchemy, including freshly created connections after a reconnect.
+    """
+    if config is None:
+        config = getattr(CalibreDB, "config", None)
+    title_regex = getattr(config, "config_title_regex", None) or _default_title_regex()
+
+    def _title_sort(title):
+        title_pat = re.compile(title_regex, re.IGNORECASE)
+        match = title_pat.search(title)
+        if match:
+            prep = match.group(1)
+            title = title[len(prep):] + ', ' + prep
+        return strip_whitespaces(title)
+
+    try:
+        dbapi_connection.create_function("title_sort", 1, _title_sort)
+        dbapi_connection.create_function("uuid4", 0, lambda: str(uuid4()))
+        dbapi_connection.create_function("lower", 1, lcase)
+    except sqliteOperationalError:
+        # Not every DB-API connection exposes create_function (e.g. wrappers
+        # used in tests); normal operation should continue in that case.
+        pass
 
 
 def title_sort(title, config):
