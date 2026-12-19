@@ -261,7 +261,7 @@ else:
 lines += [
     '',
     f"{C['labels']['issues']}{scope.get('total_all', 0)} · "
-    f"{C['labels']['changed']}{totals['results']}",
+    f"{C['labels']['changed']}{totals['results'] if scope.get('scoped') else 'unknown'}",
     f"{C['labels']['suppressed']}{suppressed}",
     f"{C['labels']['errors']}{errors} · {C['labels']['warnings']}{warnings}",
     '',
