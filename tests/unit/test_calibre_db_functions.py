@@ -122,3 +122,88 @@ def test_register_calibre_functions_ignores_unsupported_connection():
 
     # Must not raise: wrappers without create_function should be tolerated.
     db.register_calibre_functions(NoUdfConnection())
+
+
+def test_register_calibre_functions_ignores_non_callable_create_function():
+    class WeirdConnection:
+        create_function = "nope"
+
+    db.register_calibre_functions(WeirdConnection())
+
+
+def test_register_calibre_functions_ignores_sqlite_operational_error():
+    class BadConnection:
+        def create_function(self, *args):
+            raise sqlite3.OperationalError("boom")
+
+    db.register_calibre_functions(BadConnection())
+
+
+def test_title_sort_uses_default_regex_and_handles_no_article():
+    config = SimpleNamespace(config_title_regex=None)
+
+    assert db.title_sort("Zoo", config) == "Zoo"
+    assert db.title_sort("The Book", config) == "Book, The"
+
+
+def test_registered_title_sort_handles_no_article(tmp_path, app, monkeypatch):
+    app_db_path = _prepare_db(tmp_path)
+    config = _config(tmp_path)
+    monkeypatch.setattr(db.CalibreDB, "config", config)
+    monkeypatch.setattr(db.CalibreDB, "config_calibre_dir", str(tmp_path))
+    monkeypatch.setattr(db.CalibreDB, "app_db_path", app_db_path)
+
+    database = db.CalibreDB()
+    database.init_app(app)
+    session = None
+    try:
+        with app.app_context():
+            session = database.session
+            session.execute(text("UPDATE books SET title='Zoo' WHERE id=1662"))
+            session.commit()
+            row = session.execute(text("SELECT sort FROM books WHERE id=1662")).fetchone()
+            assert row[0] == "Zoo"
+    finally:
+        if session is not None:
+            session.close()
+            bind = session.bind
+            if bind is not None:
+                bind.dispose()
+
+
+def test_calibre_db_connection_fallback(monkeypatch):
+    database = db.CalibreDB()
+
+    class RawConn:
+        connection = "dbapi-inner"
+
+    class Wrapper:
+        connection = RawConn()
+
+        @property
+        def driver_connection(self):
+            raise AttributeError("old sqlalchemy path unavailable")
+
+    class Session:
+        def connection(self):
+            return Wrapper()
+
+    monkeypatch.setattr(db.CalibreDB, "session", Session(), raising=False)
+
+    assert database._connection() == "dbapi-inner"
+
+
+def test_register_calibre_functions_uses_default_when_config_missing(monkeypatch):
+    """Default regex is used when neither arg nor CalibreDB.config provides one."""
+    monkeypatch.setattr(db.CalibreDB, "config", None)
+    con = sqlite3.connect(":memory:")
+    try:
+        db.register_calibre_functions(con)
+        assert con.execute("select title_sort('The Book')").fetchone()[0] == "Book, The"
+        assert con.execute("select title_sort('Zoo')").fetchone()[0] == "Zoo"
+        assert con.execute("select lower('ÄBC')").fetchone()[0] == "abc"
+        uuid_value = con.execute("select uuid4()").fetchone()[0]
+        assert isinstance(uuid_value, str) and len(uuid_value) == 36
+    finally:
+        con.close()
+
