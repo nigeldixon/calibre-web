@@ -180,6 +180,7 @@ def test_unreadable_changed_list_and_scan_exit_do_not_claim_success(
     assert proc.returncode == 0
     assert "❌ Semgrep scan failed (exit None," in out
     assert "**Analysis errors:** 1" in out
+    assert "**Whole-solution issues:** 3 · **In changed files:** unknown" in out
 
 
 def test_findings_exit_code_is_not_reported_as_scan_failure(
@@ -276,7 +277,7 @@ def test_legacy_path_reports_suppressed_count_from_scope(tmp_path, run_quality_s
 
     assert proc.returncode == 0
     assert "| ✅ | 0 | 0 | 0 | 0 |" in proc.stdout
-    assert "**Whole-solution issues:** 120 · **In changed files:** 0" in proc.stdout
+    assert "**Whole-solution issues:** 120 · **In changed files:** unknown" in proc.stdout
     assert "**Suppressed in source:** 1" in proc.stdout
 
 
@@ -493,7 +494,7 @@ def test_legacy_path_tolerates_null_exec_errors_in_scope(tmp_path, run_quality_s
     out = proc.stdout
     assert proc.returncode == 0
     assert "**Analysis errors:** 0 · **Analysis warnings:** 0" in out
-    assert "**Whole-solution issues:** 5 · **In changed files:** 1" in out
+    assert "**Whole-solution issues:** 5 · **In changed files:** unknown" in out
     assert "❌ Semgrep scan failed" not in out
 
 
