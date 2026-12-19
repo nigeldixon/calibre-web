@@ -31,6 +31,25 @@ def _make_metadata_db(path):
     connection.close()
 
 
+def _config(tmp_path):
+    return SimpleNamespace(
+        config_calibre_dir=str(tmp_path),
+        config_title_regex=r"^(A|The|An)(\s+|(?<='))",
+        config_books_per_page=10,
+        config_random_books=0,
+        config_restricted_column=0,
+        invalidate=lambda *args: None,
+    )
+
+
+def _prepare_db(tmp_path):
+    metadata_path = str(tmp_path / "metadata.db")
+    app_db_path = str(tmp_path / "app.db")
+    _make_metadata_db(metadata_path)
+    sqlite3.connect(app_db_path).close()
+    return app_db_path
+
+
 def test_book_update_works_without_explicit_create_functions(tmp_path, app, monkeypatch):
     """A book write must not fail when the title_sort UDF was never requested.
 
@@ -39,19 +58,8 @@ def test_book_update_works_without_explicit_create_functions(tmp_path, app, monk
     remember create_functions(config) makes operations such as format deletion
     fail with "no such function: title_sort" on a fresh connection.
     """
-    metadata_path = str(tmp_path / "metadata.db")
-    app_db_path = str(tmp_path / "app.db")
-    _make_metadata_db(metadata_path)
-    sqlite3.connect(app_db_path).close()
-
-    config = SimpleNamespace(
-        config_calibre_dir=str(tmp_path),
-        config_title_regex=r"^(A|The|An)(\s+|(?<='))",
-        config_books_per_page=10,
-        config_random_books=0,
-        config_restricted_column=0,
-        invalidate=lambda *args: None,
-    )
+    app_db_path = _prepare_db(tmp_path)
+    config = _config(tmp_path)
     monkeypatch.setattr(db.CalibreDB, "config", config)
     monkeypatch.setattr(db.CalibreDB, "config_calibre_dir", str(tmp_path))
     monkeypatch.setattr(db.CalibreDB, "app_db_path", app_db_path)
@@ -78,3 +86,39 @@ def test_book_update_works_without_explicit_create_functions(tmp_path, app, monk
             bind = session.bind
             if bind is not None:
                 bind.dispose()
+
+
+def test_create_functions_accepts_explicit_config(tmp_path, app, monkeypatch):
+    """Explicit create_functions(config) must apply that config's title regex."""
+    app_db_path = _prepare_db(tmp_path)
+    base_config = _config(tmp_path)
+    monkeypatch.setattr(db.CalibreDB, "config", base_config)
+    monkeypatch.setattr(db.CalibreDB, "config_calibre_dir", str(tmp_path))
+    monkeypatch.setattr(db.CalibreDB, "app_db_path", app_db_path)
+
+    database = db.CalibreDB()
+    database.init_app(app)
+    session = None
+    try:
+        with app.app_context():
+            session = database.session
+            # Use a config that strips a different article so we can observe it.
+            database.create_functions(SimpleNamespace(config_title_regex=r"^(Das|The|An)(\s+|(?<='))"))
+            session.execute(text("UPDATE books SET title='Das Boot' WHERE id=1662"))
+            session.commit()
+            row = session.execute(text("SELECT sort FROM books WHERE id=1662")).fetchone()
+            assert row[0] == "Boot, Das"
+    finally:
+        if session is not None:
+            session.close()
+            bind = session.bind
+            if bind is not None:
+                bind.dispose()
+
+
+def test_register_calibre_functions_ignores_unsupported_connection():
+    class NoUdfConnection:
+        pass
+
+    # Must not raise: wrappers without create_function should be tolerated.
+    db.register_calibre_functions(NoUdfConnection())

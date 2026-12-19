@@ -48,7 +48,7 @@ from flask_babel import gettext as _
 from flask_babel import get_locale
 from flask import flash, g, Flask
 
-from . import logger, ub, isoLanguages
+from . import constants, logger, ub, isoLanguages
 from .pagination import Pagination
 from .string_helper import strip_whitespaces
 
@@ -1248,9 +1248,15 @@ def lcase(s):
         return s.lower()
 
 
-def _default_title_regex():
-    return (r"^(A|The|An|Der|Die|Das|Den|Ein|Eine"
-            r"|Einen|Dem|Des|Einem|Eines|Le|La|Les|L'|Un|Une)(\s+|(?<='))")
+_DEFAULT_TITLE_REGEX = constants.DEFAULT_TITLE_REGEX
+
+
+def _title_sort_value(title, title_pat):
+    match = title_pat.search(title)
+    if match:
+        prep = match.group(1)
+        title = title[len(prep):] + ', ' + prep
+    return strip_whitespaces(title)
 
 
 def register_calibre_functions(dbapi_connection, connection_record=None, config=None):
@@ -1263,34 +1269,30 @@ def register_calibre_functions(dbapi_connection, connection_record=None, config=
     """
     if config is None:
         config = getattr(CalibreDB, "config", None)
-    title_regex = getattr(config, "config_title_regex", None) or _default_title_regex()
-
-    def _title_sort(title):
-        title_pat = re.compile(title_regex, re.IGNORECASE)
-        match = title_pat.search(title)
-        if match:
-            prep = match.group(1)
-            title = title[len(prep):] + ', ' + prep
-        return strip_whitespaces(title)
-
-    try:
-        dbapi_connection.create_function("title_sort", 1, _title_sort)
-        dbapi_connection.create_function("uuid4", 0, lambda: str(uuid4()))
-        dbapi_connection.create_function("lower", 1, lcase)
-    except sqliteOperationalError:
+    title_regex = getattr(config, "config_title_regex", None) or _DEFAULT_TITLE_REGEX
+    title_pat = re.compile(title_regex, re.IGNORECASE)
+    create_function = getattr(dbapi_connection, "create_function", None)
+    if not callable(create_function):
         # Not every DB-API connection exposes create_function (e.g. wrappers
         # used in tests); normal operation should continue in that case.
+        return
+
+    def _title_sort(title):
+        return _title_sort_value(title, title_pat)
+
+    try:
+        create_function("title_sort", 1, _title_sort)
+        create_function("uuid4", 0, lambda: str(uuid4()))
+        create_function("lower", 1, lcase)
+    except sqliteOperationalError:
         pass
 
 
 def title_sort(title, config):
     # calibre sort stuff
-    title_pat = re.compile(config.config_title_regex, re.IGNORECASE)
-    match = title_pat.search(title)
-    if match:
-        prep = match.group(1)
-        title = title[len(prep):] + ', ' + prep
-    return strip_whitespaces(title)
+    title_regex = getattr(config, "config_title_regex", None) or _DEFAULT_TITLE_REGEX
+    title_pat = re.compile(title_regex, re.IGNORECASE)
+    return _title_sort_value(title, title_pat)
 
 class Category:
     name = None
