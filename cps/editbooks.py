@@ -549,6 +549,12 @@ def read_selected_books():
     return ""
 
 
+def _merge_data_path(book, data):
+    """On-disk path for a book's format row."""
+    return os.path.normpath(os.path.join(config.get_book_path(), book.path,
+                                         data.name + "." + data.format.lower()))
+
+
 @editbook.route("/ajax/mergebooks", methods=['POST'])
 @user_login_required
 @edit_required
@@ -573,35 +579,82 @@ def merge_list_book():
         return make_response(jsonify(success=False, error=_("No books to merge were found")), 404)
     source_ids = [book.id for book in source_books]
 
-    to_file = {file.format for file in to_book.data}
+    target_rows = {}
+    for data in to_book.data:
+        target_rows.setdefault(data.format.upper(), []).append(data)
+
+    source_rows = {}
+    for from_book in source_books:
+        for element in from_book.data:
+            book_format = element.format.upper()
+            source_path = os.path.normpath(os.path.join(config.get_book_path(),
+                                                        from_book.path,
+                                                        element.name + "." + element.format.lower()))
+            source_rows.setdefault(book_format, []).append(
+                (element, source_path, os.path.isfile(source_path)))
+    # Prefer a source row whose file is actually present when repairing a
+    # broken target row. Rows with missing files remain as a last resort so the
+    # copy still fails loudly instead of silently dropping the format.
+    for candidates in source_rows.values():
+        candidates.sort(key=lambda candidate: not candidate[2])
+
     author_name = to_book.authors[0].name if to_book.authors else ""
     to_name = helper.get_valid_filename(to_book.title, chars=96)
     if author_name:
         to_name += ' - ' + helper.get_valid_filename(author_name, chars=96)
 
+    def target_path(data):
+        return _merge_data_path(to_book, data)
+
+    def destination_path(book_format):
+        return os.path.normpath(os.path.join(config.get_book_path(), to_book.path,
+                                             to_name + "." + book_format.lower()))
+
+    unrepairable = []
+    for book_format, data_rows in target_rows.items():
+        missing_rows = [data for data in data_rows if not os.path.isfile(target_path(data))]
+        if missing_rows and not source_rows.get(book_format):
+            unrepairable.append(target_path(missing_rows[0]))
+    if unrepairable:
+        calibre_db.session.rollback()
+        message = _("Merge failed: the kept book is missing file(s): %(files)s",
+                    files=", ".join(unrepairable))
+        log.error(message)
+        return make_response(jsonify(success=False, error=message), 500)
+
+    repairs = []
+    for book_format, data_rows in target_rows.items():
+        missing_rows = [data for data in data_rows if not os.path.isfile(target_path(data))]
+        if missing_rows:
+            element, source_path, __ = source_rows[book_format][0]
+            repairs.append((book_format, element, source_path, missing_rows))
+    for book_format, candidates in source_rows.items():
+        if book_format not in target_rows:
+            element, source_path, __ = candidates[0]
+            repairs.append((book_format, element, source_path, []))
+
     copied_files = []
     try:
         calibre_db.create_functions(config)
-        for from_book in source_books:
-            for element in from_book.data:
-                if element.format in to_file:
-                    continue
-                # create new data entry with: book_id, book_format, uncompressed_size, name
-                filepath_new = os.path.normpath(os.path.join(config.get_book_path(),
-                                                             to_book.path,
-                                                             to_name + "." + element.format.lower()))
-                filepath_old = os.path.normpath(os.path.join(config.get_book_path(),
-                                                             from_book.path,
-                                                             element.name + "." + element.format.lower()))
-                existed = os.path.exists(filepath_new)
-                copyfile(filepath_old, filepath_new)
-                if not existed:
-                    copied_files.append(filepath_new)
+        for book_format, element, source_path, missing_rows in repairs:
+            filepath_new = destination_path(book_format)
+            existed = os.path.exists(filepath_new)
+            copyfile(source_path, filepath_new)
+            if not existed:
+                copied_files.append(filepath_new)
+            if missing_rows:
+                for data in missing_rows:
+                    data.name = to_name
+            else:
                 to_book.data.append(db.Data(to_book.id,
                                             element.format,
                                             element.uncompressed_size,
                                             to_name))
-                to_file.add(element.format)
+        invalid_files = [target_path(data) for data in to_book.data
+                         if not os.path.isfile(target_path(data))]
+        if invalid_files:
+            raise OSError(_("Merged book is missing file(s): %(files)s",
+                            files=", ".join(invalid_files)))
         to_book.last_modified = datetime.now(timezone.utc)
         calibre_db.set_metadata_dirty(to_book.id)
         calibre_db.session.commit()
@@ -617,11 +670,13 @@ def merge_list_book():
                                      error=_("Merge failed. Check the server log for details.")), 500)
 
     merged_ids = []
-    delete_failed = False
+    failed_ids = []
     for book_id in source_ids:
         result = delete_book_from_table(book_id)
-        if result and result.get("type") == "danger":
-            delete_failed = True
+        if result and result.get("type") in ("danger", "warning"):
+            failed_ids.append(book_id)
+            log.error("Merge cleanup failed for source book %s: %s", book_id,
+                      result.get("message"))
         else:
             kobo_sync_status.remove_synced_book(book_id)
             merged_ids.append(book_id)
@@ -629,10 +684,10 @@ def merge_list_book():
     if config.config_use_google_drive:
         gdriveutils.updateGdriveCalibreFromLocal()
 
-    if delete_failed:
+    if failed_ids:
         return make_response(jsonify(success=False,
                                      error=_("Some books could not be removed after merging."),
-                                     failed=[book_id for book_id in source_ids if book_id not in merged_ids],
+                                     failed=failed_ids,
                                      merged=merged_ids), 500)
     return make_response(jsonify(success=True, merged=merged_ids))
 

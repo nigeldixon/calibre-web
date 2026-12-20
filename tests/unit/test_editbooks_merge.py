@@ -65,6 +65,7 @@ def test_merge_books_copies_every_source_and_deletes_all_sources(monkeypatch, ap
     (library / "Target").mkdir(parents=True)
     (library / "Source1").mkdir(parents=True)
     (library / "Source2").mkdir(parents=True)
+    (library / "Target" / "target.epub").write_bytes(b"epub")
     (library / "Source1" / "one.pdf").write_bytes(b"pdf")
     (library / "Source2" / "two.mobi").write_bytes(b"mobi")
 
@@ -114,6 +115,7 @@ def test_merge_books_rolls_back_and_cleans_up_when_a_copy_fails(monkeypatch, app
     (library / "Target").mkdir(parents=True)
     (library / "Source1").mkdir(parents=True)
     (library / "Source2").mkdir(parents=True)
+    (library / "Target" / "target.epub").write_bytes(b"epub")
     (library / "Source1" / "one.pdf").write_bytes(b"pdf")
     # Source2's MOBI file is intentionally missing.
 
@@ -137,6 +139,7 @@ def test_merge_books_rolls_back_and_cleans_up_when_a_copy_fails(monkeypatch, app
 def _install_target_and_source(monkeypatch, library, calls, target_data=None, source_data=None):
     (library / "Target").mkdir(parents=True, exist_ok=True)
     (library / "Source").mkdir(parents=True, exist_ok=True)
+    (library / "Target" / "target.epub").write_bytes(b"epub")
     target = _book(1, "Target", target_data or [_data("EPUB", "target")])
     source = _book(2, "Source", source_data or [_data("PDF", "source")])
     _install_common_monkeypatches(monkeypatch, library, {1: target, 2: source}, calls)
@@ -210,6 +213,7 @@ def test_merge_books_skips_formats_the_target_already_has(monkeypatch, app, tmp_
         calls,
         source_data=[_data("EPUB", "duplicate"), _data("PDF", "source")],
     )
+    (tmp_path / "library" / "Source" / "duplicate.epub").write_bytes(b"duplicate")
     (tmp_path / "library" / "Source" / "source.pdf").write_bytes(b"pdf")
 
     with app.test_request_context("/", json={"Merge_books": [1, 2]}):
@@ -227,6 +231,7 @@ def test_merge_books_ignores_cleanup_errors_after_a_failed_copy(monkeypatch, app
     (library / "Target").mkdir(parents=True)
     (library / "Source1").mkdir(parents=True)
     (library / "Source2").mkdir(parents=True)
+    (library / "Target" / "target.epub").write_bytes(b"epub")
     (library / "Source1" / "one.pdf").write_bytes(b"pdf")
 
     target = _book(1, "Target", [_data("EPUB", "target")])
@@ -292,3 +297,92 @@ def test_merge_books_updates_google_drive_when_enabled(monkeypatch, app, tmp_pat
 
     assert response.status_code == 200
     assert "gdrive" in calls
+
+
+def test_merge_books_repairs_target_format_row_with_missing_file(monkeypatch, app, tmp_path):
+    """A stale target format row must be repaired from a good source file."""
+    calls = []
+    library = tmp_path / "library"
+    (library / "Target").mkdir(parents=True)
+    (library / "Source").mkdir(parents=True)
+    (library / "Source" / "source.kepub").write_bytes(b"kepub")
+
+    target = _book(1, "Target", [_data("KEPUB", "stale-name")])
+    source = _book(2, "Source", [_data("KEPUB", "source")])
+    _install_common_monkeypatches(monkeypatch, library, {1: target, 2: source}, calls)
+
+    with app.test_request_context("/", json={"Merge_books": [1, 2]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 200
+    assert [data.format for data in target.data] == ["KEPUB"]
+    assert target.data[0].name == "Book"
+    assert (library / "Target" / "Book.kepub").read_bytes() == b"kepub"
+    assert not (library / "Target" / "stale-name.kepub").exists()
+    assert ("delete", 2) in calls
+
+
+def test_merge_books_rejects_broken_target_row_without_a_source_copy(monkeypatch, app, tmp_path):
+    """Merge must not report success while a kept format row has no file."""
+    calls = []
+    library = tmp_path / "library"
+    (library / "Target").mkdir(parents=True)
+    (library / "Source").mkdir(parents=True)
+    (library / "Source" / "source.pdf").write_bytes(b"pdf")
+
+    target = _book(1, "Target", [_data("EPUB", "missing")])
+    source = _book(2, "Source", [_data("PDF", "source")])
+    _install_common_monkeypatches(monkeypatch, library, {1: target, 2: source}, calls)
+
+    with app.test_request_context("/", json={"Merge_books": [1, 2]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 500
+    assert response.get_json()["success"] is False
+    assert "missing" in response.get_json()["error"]
+    assert not (library / "Target" / "Book.pdf").exists()
+    assert "commit" not in calls
+    assert ("delete", 2) not in calls
+
+
+def test_merge_books_ignores_missing_source_file_when_target_file_exists(monkeypatch, app, tmp_path):
+    """A stale source row must not block merge if the kept file is valid."""
+    calls = []
+    target, source = _install_target_and_source(
+        monkeypatch,
+        tmp_path / "library",
+        calls,
+        source_data=[_data("EPUB", "absent")],
+    )
+
+    with app.test_request_context("/", json={"Merge_books": [1, 2]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 200
+    assert [data.format for data in target.data] == ["EPUB"]
+    assert target.data[0].name == "target"
+    assert ("delete", 2) in calls
+
+
+def test_merge_books_reports_cleanup_warnings_as_failures(monkeypatch, app, tmp_path):
+    calls = []
+    target, source = _install_target_and_source(
+        monkeypatch,
+        tmp_path / "library",
+        calls,
+    )
+    (tmp_path / "library" / "Source" / "source.pdf").write_bytes(b"pdf")
+    monkeypatch.setattr(editbooks, "delete_book_from_table", lambda book_id: (
+        {"type": "warning", "message": "files left behind"}
+    ))
+
+    with app.test_request_context("/", json={"Merge_books": [1, 2]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 500
+    payload = response.get_json()
+    assert payload["success"] is False
+    assert payload["failed"] == [2]
+    assert payload["merged"] == []
+    assert "files left behind" not in payload["error"]
+    assert ("remove", (2,), {}) not in calls
