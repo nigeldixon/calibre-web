@@ -468,3 +468,77 @@ def test_merge_books_repair_overwrites_stray_destination_without_deleting_it_on_
     assert "commit" not in calls
     assert ("delete", 2) not in calls
     assert ("delete", 3) not in calls
+
+
+def test_merge_books_repair_prefers_source_file_that_exists(monkeypatch, app, tmp_path):
+    """When multiple source rows exist, repair uses one with a present file."""
+    calls = []
+    library = tmp_path / "library"
+    (library / "Target").mkdir(parents=True)
+    (library / "Source1").mkdir(parents=True)
+    (library / "Source2").mkdir(parents=True)
+    # Source1 EPUB row points to missing file; Source2 has the real file.
+    (library / "Source2" / "good.epub").write_bytes(b"good-epub")
+
+    target = _book(1, "Target", [_data("EPUB", "stale-name")])
+    source1 = _book(2, "Source1", [_data("EPUB", "missing")])
+    source2 = _book(3, "Source2", [_data("EPUB", "good")])
+    _install_common_monkeypatches(monkeypatch, library,
+                                  {1: target, 2: source1, 3: source2}, calls)
+
+    with app.test_request_context("/", json={"Merge_books": [1, 2, 3]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 200
+    assert target.data[0].name == "Book"
+    assert (library / "Target" / "Book.epub").read_bytes() == b"good-epub"
+    assert ("delete", 2) in calls
+    assert ("delete", 3) in calls
+
+
+def test_merge_books_repair_overwrites_existing_stray_destination_on_success(monkeypatch, app, tmp_path):
+    """Repair may overwrite a stray canonical file; success must keep it."""
+    calls = []
+    library = tmp_path / "library"
+    (library / "Target").mkdir(parents=True)
+    (library / "Source").mkdir(parents=True)
+    # Stale DB row name differs, but stray canonical destination exists.
+    (library / "Target" / "Book.epub").write_bytes(b"stray")
+    (library / "Source" / "source.epub").write_bytes(b"fixed")
+
+    target = _book(1, "Target", [_data("EPUB", "stale-name")])
+    source = _book(2, "Source", [_data("EPUB", "source")])
+    _install_common_monkeypatches(monkeypatch, library, {1: target, 2: source}, calls)
+
+    with app.test_request_context("/", json={"Merge_books": [1, 2]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 200
+    assert (library / "Target" / "Book.epub").read_bytes() == b"fixed"
+    assert target.data[0].name == "Book"
+    assert ("delete", 2) in calls
+
+
+def test_merge_books_fails_when_copy_does_not_produce_target_file(monkeypatch, app, tmp_path):
+    """Defensive: if a copy leaves no file behind, merge must fail safely."""
+    calls = []
+    library = tmp_path / "library"
+    (library / "Target").mkdir(parents=True)
+    (library / "Source").mkdir(parents=True)
+    (library / "Target" / "target.epub").write_bytes(b"epub")
+    (library / "Source" / "source.pdf").write_bytes(b"pdf")
+
+    target = _book(1, "Target", [_data("EPUB", "target")])
+    source = _book(2, "Source", [_data("PDF", "source")])
+    _install_common_monkeypatches(monkeypatch, library, {1: target, 2: source}, calls)
+    monkeypatch.setattr(editbooks, "copyfile", lambda src, dst: None)
+
+    with app.test_request_context("/", json={"Merge_books": [1, 2]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 500
+    payload = response.get_json()
+    assert payload["success"] is False
+    assert "Merge failed" in payload["error"]
+    assert "commit" not in calls
+    assert ("delete", 2) not in calls

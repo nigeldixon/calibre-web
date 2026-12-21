@@ -655,11 +655,16 @@ def merge_list_book():
                                             element.uncompressed_size,
                                             to_name))
 
-        # Recompute: stale rows may now be valid after a repair, or a duplicate
-        # stale row may remain while a valid row exists for the same format.
+        # Recompute from all rows (including newly appended ones): stale rows may
+        # now be valid after a repair, or a duplicate stale row may remain while a
+        # valid row exists for the same format.
+        rows_by_format = {}
+        for data in to_book.data:
+            rows_by_format.setdefault(data.format.upper(), []).append(data)
+
         prunable = []
         invalid_files = []
-        for book_format, data_rows in target_rows.items():
+        for book_format, data_rows in rows_by_format.items():
             valid_rows = [data for data in data_rows if os.path.isfile(target_path(data))]
             missing_rows = [data for data in data_rows if data not in valid_rows]
             if missing_rows and not valid_rows:
