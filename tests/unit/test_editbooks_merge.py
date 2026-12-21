@@ -437,3 +437,34 @@ def test_merge_books_keeps_repaired_row_and_prunes_other_unrepaired_stale_row(mo
     # one of the two duplicate rows is pruned; the kept one remains
     assert len(deleted) == 1
     assert deleted[0] is stale_other or deleted[0] is repaired
+
+
+def test_merge_books_repair_overwrites_stray_destination_without_deleting_it_on_rollback(monkeypatch, app, tmp_path):
+    """A preexisting destination file must not be removed by merge rollback."""
+    calls = []
+    library = tmp_path / "library"
+    (library / "Target").mkdir(parents=True)
+    (library / "Source1").mkdir(parents=True)
+    (library / "Source2").mkdir(parents=True)
+    # DB row points at a missing file, but a stray file already exists at the
+    # canonical destination name that repair will write.
+    (library / "Target" / "Book.epub").write_bytes(b"stray")
+    (library / "Source1" / "source.epub").write_bytes(b"fixed")
+    # Source2 MOBI is missing so the merge fails after EPUB repair.
+
+    target = _book(1, "Target", [_data("EPUB", "stale-name")])
+    source1 = _book(2, "Source1", [_data("EPUB", "source")])
+    source2 = _book(3, "Source2", [_data("MOBI", "missing")])
+    _install_common_monkeypatches(monkeypatch, library,
+                                  {1: target, 2: source1, 3: source2}, calls)
+
+    with app.test_request_context("/", json={"Merge_books": [1, 2, 3]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 500
+    # Preexisting destination file was overwritten during repair attempt but must
+    # not be deleted by rollback (it wasn't created by this merge).
+    assert (library / "Target" / "Book.epub").exists()
+    assert "commit" not in calls
+    assert ("delete", 2) not in calls
+    assert ("delete", 3) not in calls
