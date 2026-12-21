@@ -888,6 +888,220 @@ def test_book_binary_changed_with_edit_distinguishes_metadata_only_writes(monkey
     assert not kobo.book_binary_changed_with_edit(book)
 
 
+def test_sync_skips_preview_redownload_when_book_file_missing(monkeypatch, app):
+    """Missing local files must not trap sync in a Preview/Full re-download loop."""
+    app.wsgi_app.is_proxied = True
+    token = SimpleNamespace(
+        books_last_modified=datetime(2024, 1, 1),
+        books_last_created=datetime(2023, 1, 1),
+        books_last_id=-1,
+        reading_state_last_modified=datetime(2024, 1, 1),
+    )
+    monkeypatch.setattr(
+        kobo, "SyncToken",
+        SimpleNamespace(SyncToken=SimpleNamespace(from_headers=lambda headers: token)),
+    )
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(
+        role_download=lambda: True,
+        id=7,
+        kobo_only_shelves_sync=False,
+        name="tester",
+    ))
+    monkeypatch.setattr(kobo.config, "config_kepubifypath", False, raising=False)
+    monkeypatch.setattr(kobo, "pending_redownload_device_key", lambda: "device")
+    monkeypatch.setattr(kobo.kobo_sync_status, "pending_redownload_ids", lambda key: set())
+    consumed = []
+    marked = []
+    monkeypatch.setattr(kobo.kobo_sync_status, "consume_pending_redownload",
+                        lambda book_id, device_key=None: consumed.append((book_id, device_key)))
+    monkeypatch.setattr(kobo.kobo_sync_status, "mark_pending_redownload",
+                        lambda book_id, device_key=None: marked.append((book_id, device_key)))
+    monkeypatch.setattr(kobo.kobo_sync_status, "add_synced_books", lambda book_id: None)
+    monkeypatch.setattr(kobo, "get_book_binary_change_time", lambda book: None)
+    monkeypatch.setattr(kobo, "get_download_url_for_book",
+                        lambda *args, **kwargs: "download-url")
+    monkeypatch.setattr(kobo, "get_or_create_reading_state",
+                        lambda book_id: SimpleNamespace(last_modified=datetime(2024, 1, 1)))
+    monkeypatch.setattr(kobo, "get_kobo_reading_state_response",
+                        lambda book, state: {"LastModified": state.last_modified})
+    monkeypatch.setattr(kobo, "get_metadata",
+                        lambda book: {"Title": book.title, "RevisionId": book.uuid})
+    monkeypatch.setattr(kobo, "sync_shelves", lambda *args, **kwargs: None)
+
+    sync_results = []
+    cont_flags = []
+
+    def capture_response(sync_token, results, set_cont=False):
+        sync_results.extend(results)
+        cont_flags.append(set_cont)
+        return "sync-response"
+
+    monkeypatch.setattr(kobo, "generate_sync_response", capture_response)
+
+    book = SimpleNamespace(
+        id=1662,
+        uuid="book-uuid",
+        title="Bully Wars Vol. 1",
+        timestamp=datetime(2024, 1, 2),
+        last_modified=datetime(2024, 1, 3),
+        path="Author/Book",
+        data=[SimpleNamespace(name="book", format="KEPUB", uncompressed_size=5)],
+    )
+    row = SimpleNamespace(Books=book, is_archived=False, last_modified=None, date_added=None)
+    books_model = SimpleNamespace(
+        id=column("books.id"),
+        timestamp=column("books.timestamp"),
+        last_modified=column("books.last_modified"),
+    )
+    reading_state_model = SimpleNamespace(
+        book_id=column("reading.book_id"),
+        user_id=column("reading.user_id"),
+        last_modified=column("reading.last_modified"),
+    )
+
+    def session_query(*args, **kwargs):
+        if args and args[0] is reading_state_model:
+            return RecordingQuery()
+        if len(args) == 1 and args[0] is books_model:
+            return RecordingQuery(rows=[book])
+        return RecordingQuery(rows=[row], count=1)
+
+    monkeypatch.setattr(kobo, "db", SimpleNamespace(
+        Books=books_model,
+        Data=SimpleNamespace(format=column("books.format")),
+    ))
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        reconnect_db=lambda *args, **kwargs: None,
+        session=SimpleNamespace(query=session_query),
+        common_filters=lambda **kwargs: column("common_filter"),
+    ))
+    monkeypatch.setattr(kobo, "ub", SimpleNamespace(
+        app_DB_path="app.db",
+        session=SimpleNamespace(query=lambda *args, **kwargs: RecordingQuery()),
+        ArchivedBook=SimpleNamespace(
+            book_id=column("archived.book_id"),
+            user_id=column("archived.user_id"),
+            last_modified=column("archived.last_modified"),
+            is_archived=column("archived.is_archived"),
+        ),
+        KoboReadingState=reading_state_model,
+    ))
+
+    with app.test_request_context("/kobo/token/v1/library/sync"):
+        assert _unwrap(kobo.HandleSyncRequest)() == "sync-response"
+
+    assert marked == []
+    assert consumed == []
+    assert cont_flags == [False]
+    assert token.books_last_id == 1662
+    assert token.books_last_modified == datetime(2024, 1, 3)
+    # Missing file means we cannot safely do Preview->Full; emit metadata-only update.
+    assert "ChangedProductMetadata" in sync_results[0] or "ChangedEntitlement" in sync_results[0]
+
+
+def test_sync_clears_pending_redownload_when_book_file_missing(monkeypatch, app):
+    """A pending Preview->Full exchange can't complete if the file is gone."""
+    app.wsgi_app.is_proxied = True
+    token = SimpleNamespace(
+        books_last_modified=datetime(2024, 1, 1),
+        books_last_created=datetime(2023, 1, 1),
+        books_last_id=-1,
+        reading_state_last_modified=datetime(2024, 1, 1),
+    )
+    monkeypatch.setattr(
+        kobo, "SyncToken",
+        SimpleNamespace(SyncToken=SimpleNamespace(from_headers=lambda headers: token)),
+    )
+    monkeypatch.setattr(kobo, "current_user", SimpleNamespace(
+        role_download=lambda: True,
+        id=7,
+        kobo_only_shelves_sync=False,
+        name="tester",
+    ))
+    monkeypatch.setattr(kobo.config, "config_kepubifypath", False, raising=False)
+    monkeypatch.setattr(kobo, "pending_redownload_device_key", lambda: "device")
+    monkeypatch.setattr(kobo.kobo_sync_status, "pending_redownload_ids", lambda key: {1662})
+    consumed = []
+    marked = []
+    monkeypatch.setattr(kobo.kobo_sync_status, "consume_pending_redownload",
+                        lambda book_id, device_key=None: consumed.append((book_id, device_key)))
+    monkeypatch.setattr(kobo.kobo_sync_status, "mark_pending_redownload",
+                        lambda book_id, device_key=None: marked.append((book_id, device_key)))
+    monkeypatch.setattr(kobo.kobo_sync_status, "add_synced_books", lambda book_id: None)
+    monkeypatch.setattr(kobo, "get_book_binary_change_time", lambda book: None)
+    monkeypatch.setattr(kobo, "get_download_url_for_book",
+                        lambda *args, **kwargs: "download-url")
+    monkeypatch.setattr(kobo, "get_or_create_reading_state",
+                        lambda book_id: SimpleNamespace(last_modified=datetime(2024, 1, 1)))
+    monkeypatch.setattr(kobo, "get_kobo_reading_state_response",
+                        lambda book, state: {"LastModified": state.last_modified})
+    monkeypatch.setattr(kobo, "get_metadata",
+                        lambda book: {"Title": book.title, "RevisionId": book.uuid})
+    monkeypatch.setattr(kobo, "sync_shelves", lambda *args, **kwargs: None)
+
+    sync_results = []
+    cont_flags = []
+    monkeypatch.setattr(kobo, "generate_sync_response",
+                        lambda sync_token, results, set_cont=False: (sync_results.extend(results), cont_flags.append(set_cont), "sync-response")[-1])
+
+    book = SimpleNamespace(
+        id=1662,
+        uuid="book-uuid",
+        title="Bully Wars Vol. 1",
+        timestamp=datetime(2024, 1, 2),
+        last_modified=datetime(2024, 1, 3),
+        path="Author/Book",
+        data=[SimpleNamespace(name="book", format="KEPUB", uncompressed_size=5)],
+    )
+    row = SimpleNamespace(Books=book, is_archived=False, last_modified=None, date_added=None)
+    books_model = SimpleNamespace(
+        id=column("books.id"),
+        timestamp=column("books.timestamp"),
+        last_modified=column("books.last_modified"),
+    )
+    reading_state_model = SimpleNamespace(
+        book_id=column("reading.book_id"),
+        user_id=column("reading.user_id"),
+        last_modified=column("reading.last_modified"),
+    )
+
+    def session_query(*args, **kwargs):
+        if args and args[0] is reading_state_model:
+            return RecordingQuery()
+        if len(args) == 1 and args[0] is books_model:
+            return RecordingQuery(rows=[book])
+        return RecordingQuery(rows=[row], count=1)
+
+    monkeypatch.setattr(kobo, "db", SimpleNamespace(
+        Books=books_model,
+        Data=SimpleNamespace(format=column("books.format")),
+    ))
+    monkeypatch.setattr(kobo, "calibre_db", SimpleNamespace(
+        reconnect_db=lambda *args, **kwargs: None,
+        session=SimpleNamespace(query=session_query),
+        common_filters=lambda **kwargs: column("common_filter"),
+    ))
+    monkeypatch.setattr(kobo, "ub", SimpleNamespace(
+        app_DB_path="app.db",
+        session=SimpleNamespace(query=lambda *args, **kwargs: RecordingQuery()),
+        ArchivedBook=SimpleNamespace(
+            book_id=column("archived.book_id"),
+            user_id=column("archived.user_id"),
+            last_modified=column("archived.last_modified"),
+            is_archived=column("archived.is_archived"),
+        ),
+        KoboReadingState=reading_state_model,
+    ))
+
+    with app.test_request_context("/kobo/token/v1/library/sync"):
+        assert _unwrap(kobo.HandleSyncRequest)() == "sync-response"
+
+    assert (1662, "device") in consumed
+    assert marked == []
+    assert cont_flags == [False]
+    assert not any("NewEntitlement" in item for item in sync_results)
+
+
 def test_get_cover_image_id_is_versioned_and_normalized(monkeypatch, tmp_path):
     library = tmp_path / "library"
     cover = library / "Author" / "Book" / "cover.jpg"
@@ -2299,8 +2513,12 @@ def test_sync_batches_new_entitlements_and_skips_duplicate_formats(monkeypatch, 
     monkeypatch.setattr(kobo.kobo_sync_status, "mark_pending_redownload",
                         lambda book_id, device_key=None: None)
     monkeypatch.setattr(kobo.kobo_sync_status, "add_synced_books", lambda book_id: None)
-    monkeypatch.setattr(kobo, "book_binary_changed_with_edit", lambda book: False)
-    monkeypatch.setattr(kobo, "book_binary_changed_since", lambda book, timestamp: False)
+    monkeypatch.setattr(kobo, "get_book_binary_change_time",
+                        lambda book: datetime(2024, 1, 1))
+    monkeypatch.setattr(kobo, "book_binary_changed_with_edit",
+                        lambda book, binary_change_time=None: False)
+    monkeypatch.setattr(kobo, "book_binary_changed_since",
+                        lambda book, timestamp, binary_change_time=None: False)
     monkeypatch.setattr(kobo, "get_download_url_for_book",
                         lambda *args, **kwargs: "download-url")
     monkeypatch.setattr(kobo, "get_or_create_reading_state",

@@ -49,6 +49,7 @@ def test_merge_list_book_marks_target_changed_for_sync(monkeypatch, app, tmp_pat
     library = tmp_path / "library"
     (library / "Target" / "Author").mkdir(parents=True)
     (library / "Source").mkdir(parents=True)
+    (library / "Target" / "Author" / "target.epub").write_bytes(b"epub")
     (library / "Source" / "original.pdf").write_bytes(b"pdf")
 
     to_book = SimpleNamespace(
@@ -56,7 +57,7 @@ def test_merge_list_book_marks_target_changed_for_sync(monkeypatch, app, tmp_pat
         title="Target",
         authors=[SimpleNamespace(name="Author")],
         path="Target/Author",
-        data=[SimpleNamespace(format="EPUB")],
+        data=[SimpleNamespace(format="EPUB", name="target")],
         last_modified=None,
     )
     from_book = SimpleNamespace(
@@ -69,6 +70,8 @@ def test_merge_list_book_marks_target_changed_for_sync(monkeypatch, app, tmp_pat
     class FakeData:
         def __init__(self, *args):
             created.append(args)
+            self.format = args[1]
+            self.name = args[3]
 
     monkeypatch.setattr(editbooks, "current_user", SimpleNamespace(
         id=1,
@@ -79,7 +82,10 @@ def test_merge_list_book_marks_target_changed_for_sync(monkeypatch, app, tmp_pat
         get_book=lambda book_id: {1: to_book, 2: from_book}.get(book_id),
         create_functions=lambda config: None,
         set_metadata_dirty=lambda book_id: calls.append(("dirty", book_id)),
-        session=SimpleNamespace(commit=lambda: calls.append("commit")),
+        session=SimpleNamespace(
+            commit=lambda: calls.append("commit"),
+            rollback=lambda: calls.append("rollback"),
+        ),
     ))
     monkeypatch.setattr(editbooks, "helper", SimpleNamespace(
         get_valid_filename=lambda value, chars: value,

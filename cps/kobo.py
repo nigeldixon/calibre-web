@@ -470,7 +470,10 @@ def HandleSyncRequest():
         elif date_added is not None:
             ts_created = max(ts_created, date_added)
 
-        binary_changed = book_binary_changed_with_edit(book.Books)
+        binary_change_time = get_book_binary_change_time(book.Books)
+        binary_missing = binary_change_time is None
+        binary_changed = False if binary_missing else book_binary_changed_with_edit(
+            book.Books, binary_change_time=binary_change_time)
         # The creation cursor belongs to this device's sync token, so it is the
         # authority for whether the book is new *here*. A user-wide delivered
         # ledger would suppress NewEntitlement on a second/reset device.
@@ -479,12 +482,28 @@ def HandleSyncRequest():
         archive_changed = bool(
             archive_timestamp and _naive_utc(archive_timestamp) > sync_token.books_last_modified
         )
-        binary_changed_since_sync = book_binary_changed_since(
-            book.Books, sync_token.books_last_modified)
+        binary_changed_since_sync = False if binary_missing else book_binary_changed_since(
+            book.Books, sync_token.books_last_modified,
+            binary_change_time=binary_change_time)
         pending = book.Books.id in pending_ids
-        force_new = pending and not binary_changed_since_sync
+        if binary_missing and pending:
+            # The device was mid Preview->Full exchange but the file is gone.
+            # Clear the pending state and avoid forcing a download of nothing.
+            kobo_sync_status.consume_pending_redownload(book.Books.id, pending_device)
+            pending = False
+        force_new = (not binary_missing) and pending and not binary_changed_since_sync
+        if binary_missing:
+            # Broken DB/file state: never ask the device to download a missing file.
+            # Emit metadata only so the sync cursor advances instead of looping.
+            is_new = False
+            force_new = False
+            binary_changed = False
         metadata_only = not is_new and not archive_changed and not binary_changed
         reading_state_changed = kobo_reading_state.last_modified > sync_token.reading_state_last_modified
+        if binary_missing:
+            log.error(
+                "Kobo sync: missing book file for id %s (%s); skipping re-download cycle",
+                book.Books.id, getattr(book.Books, "title", ""))
 
         prepared.append({
             "book": book,
@@ -1829,6 +1848,9 @@ def _naive_utc(timestamp):
     return timestamp.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+_BINARY_CHANGE_UNSET = object()
+
+
 def get_book_binary_change_time(book):
     """Return when a Kobo-readable book file last changed, or None if unknown."""
     formats = [data for data in (getattr(book, "data", None) or [])
@@ -1846,16 +1868,18 @@ def get_book_binary_change_time(book):
     return latest
 
 
-def book_binary_changed_since(book, sync_timestamp):
-    binary_change = get_book_binary_change_time(book)
+def book_binary_changed_since(book, sync_timestamp, binary_change_time=_BINARY_CHANGE_UNSET):
+    binary_change = (get_book_binary_change_time(book)
+                     if binary_change_time is _BINARY_CHANGE_UNSET else binary_change_time)
     if binary_change is None:
         return True
     return binary_change > _naive_utc(sync_timestamp)
 
 
-def book_binary_changed_with_edit(book):
+def book_binary_changed_with_edit(book, binary_change_time=_BINARY_CHANGE_UNSET):
     """Did the edit that stamped ``last_modified`` also rewrite the book file?"""
-    binary_change = get_book_binary_change_time(book)
+    binary_change = (get_book_binary_change_time(book)
+                     if binary_change_time is _BINARY_CHANGE_UNSET else binary_change_time)
     effective_last_modified = _naive_utc(book.last_modified or book.timestamp)
     if binary_change is None or effective_last_modified is None:
         return True
