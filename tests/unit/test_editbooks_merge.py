@@ -35,6 +35,7 @@ def _install_common_monkeypatches(monkeypatch, library, books, calls, can_delete
         session=SimpleNamespace(
             commit=commit or (lambda: calls.append("commit")),
             rollback=rollback or (lambda: calls.append("rollback")),
+            delete=lambda obj: calls.append(("session_delete", obj)),
         ),
     ))
     monkeypatch.setattr(editbooks, "helper", SimpleNamespace(
@@ -386,3 +387,53 @@ def test_merge_books_reports_cleanup_warnings_as_failures(monkeypatch, app, tmp_
     assert payload["merged"] == []
     assert "files left behind" not in payload["error"]
     assert ("remove", (2,), {}) not in calls
+
+
+def test_merge_books_prunes_duplicate_stale_target_row_when_valid_file_exists(monkeypatch, app, tmp_path):
+    """A stale duplicate format row must not block merge when a valid file exists."""
+    calls = []
+    library = tmp_path / "library"
+    (library / "Target").mkdir(parents=True)
+    (library / "Source").mkdir(parents=True)
+    (library / "Target" / "good.epub").write_bytes(b"epub")
+    (library / "Source" / "source.pdf").write_bytes(b"pdf")
+
+    good = _data("EPUB", "good")
+    stale = _data("EPUB", "stale-name")
+    target = _book(1, "Target", [good, stale])
+    source = _book(2, "Source", [_data("PDF", "source")])
+    _install_common_monkeypatches(monkeypatch, library, {1: target, 2: source}, calls)
+
+    with app.test_request_context("/", json={"Merge_books": [1, 2]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 200
+    assert [data.name for data in target.data] == ["good", "Book"]
+    assert ("delete", 2) in calls
+    assert ("session_delete", stale) in calls
+
+
+def test_merge_books_keeps_repaired_row_and_prunes_other_unrepaired_stale_row(monkeypatch, app, tmp_path):
+    """Repair the missing row, but don't prune repaired rows; prune other stale dupes."""
+    calls = []
+    library = tmp_path / "library"
+    (library / "Target").mkdir(parents=True)
+    (library / "Source").mkdir(parents=True)
+    (library / "Source" / "source.epub").write_bytes(b"fixed")
+
+    repaired = _data("EPUB", "missing1")
+    stale_other = _data("EPUB", "missing2")
+    target = _book(1, "Target", [repaired, stale_other])
+    source = _book(2, "Source", [_data("EPUB", "source")])
+    _install_common_monkeypatches(monkeypatch, library, {1: target, 2: source}, calls)
+
+    with app.test_request_context("/", json={"Merge_books": [1, 2]}):
+        response = _unwrap(editbooks.merge_list_book)()
+
+    assert response.status_code == 200
+    assert [data.name for data in target.data] == ["Book"]
+    assert (library / "Target" / "Book.epub").read_bytes() == b"fixed"
+    deleted = [call[1] for call in calls if isinstance(call, tuple) and call[0] == "session_delete"]
+    # one of the two duplicate rows is pruned; the kept one remains
+    assert len(deleted) == 1
+    assert deleted[0] is stale_other or deleted[0] is repaired

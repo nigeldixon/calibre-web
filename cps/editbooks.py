@@ -612,8 +612,11 @@ def merge_list_book():
 
     unrepairable = []
     for book_format, data_rows in target_rows.items():
-        missing_rows = [data for data in data_rows if not os.path.isfile(target_path(data))]
-        if missing_rows and not source_rows.get(book_format):
+        valid_rows = [data for data in data_rows if os.path.isfile(target_path(data))]
+        missing_rows = [data for data in data_rows if data not in valid_rows]
+        # Only repair when no valid file exists for this format. A valid duplicate
+        # row means the kept format is usable; overwriting it would corrupt it.
+        if missing_rows and not valid_rows and not source_rows.get(book_format):
             unrepairable.append(target_path(missing_rows[0]))
     if unrepairable:
         calibre_db.session.rollback()
@@ -624,8 +627,9 @@ def merge_list_book():
 
     repairs = []
     for book_format, data_rows in target_rows.items():
-        missing_rows = [data for data in data_rows if not os.path.isfile(target_path(data))]
-        if missing_rows:
+        valid_rows = [data for data in data_rows if os.path.isfile(target_path(data))]
+        missing_rows = [data for data in data_rows if data not in valid_rows]
+        if missing_rows and not valid_rows:
             element, source_path, __ = source_rows[book_format][0]
             repairs.append((book_format, element, source_path, missing_rows))
     for book_format, candidates in source_rows.items():
@@ -650,11 +654,36 @@ def merge_list_book():
                                             element.format,
                                             element.uncompressed_size,
                                             to_name))
-        invalid_files = [target_path(data) for data in to_book.data
-                         if not os.path.isfile(target_path(data))]
+
+        # Recompute: stale rows may now be valid after a repair, or a duplicate
+        # stale row may remain while a valid row exists for the same format.
+        prunable = []
+        invalid_files = []
+        for book_format, data_rows in target_rows.items():
+            valid_rows = [data for data in data_rows if os.path.isfile(target_path(data))]
+            missing_rows = [data for data in data_rows if data not in valid_rows]
+            if missing_rows and not valid_rows:
+                invalid_files.extend(target_path(data) for data in missing_rows)
+                continue
+            if missing_rows and valid_rows:
+                prunable.extend(missing_rows)
+            # Dedupe valid rows resolving to the same path (e.g. multiple missing
+            # rows repaired/renamed to the same destination filename).
+            by_path = {}
+            for data in valid_rows:
+                by_path.setdefault(target_path(data), []).append(data)
+            for dupes in by_path.values():
+                if len(dupes) > 1:
+                    prunable.extend(dupes[1:])
         if invalid_files:
             raise OSError(_("Merged book is missing file(s): %(files)s",
                             files=", ".join(invalid_files)))
+        for data in prunable:
+            try:
+                to_book.data.remove(data)
+            except ValueError:
+                pass
+            calibre_db.session.delete(data)
         to_book.last_modified = datetime.now(timezone.utc)
         calibre_db.set_metadata_dirty(to_book.id)
         calibre_db.session.commit()
